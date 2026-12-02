@@ -1,0 +1,7 @@
+Traceback (most recent call last):
+  File "C:\Users\McHomak\Projects\volrota_draft\volrota_vk_to_wp_v6_4.py", line 2234, in main
+    verify_visual_editor(page, data)
+  File "C:\Users\McHomak\Projects\volrota_draft\volrota_vk_to_wp_v6_4.py", line 1785, in verify_visual_editor
+    answer = input(
+             ^^^^^^
+EOFError: EOF when reading a line

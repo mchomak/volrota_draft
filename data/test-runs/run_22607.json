@@ -1,0 +1,620 @@
+{
+  "post_id": "-158520732_22607",
+  "source": "https://vk.ru/wall-158520732_22607",
+  "status": "completed",
+  "wordpress_status": "draft",
+  "errors": [],
+  "trace": [
+    {
+      "timestamp": "2026-12-02T02:00:43+03:00",
+      "event": "wordpress.waiting_for_authorization",
+      "details": {}
+    },
+    {
+      "timestamp": "2026-12-02T02:00:46+03:00",
+      "event": "wordpress.authorization_confirmed",
+      "details": {
+        "url": "https://volrota.ru/wp-admin/edit.php"
+      }
+    },
+    {
+      "timestamp": "2026-12-02T02:00:47+03:00",
+      "event": "wordpress.posts_list_opened",
+      "details": {
+        "url": "https://volrota.ru/wp-admin/edit.php"
+      }
+    },
+    {
+      "timestamp": "2026-12-02T02:00:50+03:00",
+      "event": "wordpress.new_post_editor_opened",
+      "details": {
+        "url": "https://volrota.ru/wp-admin/post-new.php"
+      }
+    },
+    {
+      "timestamp": "2026-12-02T02:00:50+03:00",
+      "event": "wordpress.title_filled",
+      "details": {
+        "title": "Сегодня все поздравления адресованы тем, кто дарит нам жизнь, окружает безусловной любовью, заботой и теплом. Тем, чья поддержка сопровождает нас на протяжении всей жизни. Сегодня наши главные слова благодарности - мамам!"
+      }
+    },
+    {
+      "timestamp": "2026-12-02T02:00:50+03:00",
+      "event": "wordpress.gallery_workflow_started",
+      "details": {
+        "photo_count": 5
+      }
+    },
+    {
+      "timestamp": "2026-12-02T02:00:50+03:00",
+      "event": "gallery.start",
+      "details": {
+        "photo_count": 5,
+        "files": [
+          {
+            "name": "photo_01_457287487.jpg",
+            "bytes": 164865
+          },
+          {
+            "name": "photo_02_457287488.jpg",
+            "bytes": 333887
+          },
+          {
+            "name": "photo_03_457287489.jpg",
+            "bytes": 150917
+          },
+          {
+            "name": "photo_04_457287490.jpg",
+            "bytes": 202126
+          },
+          {
+            "name": "photo_05_457287491.jpg",
+            "bytes": 159614
+          }
+        ]
+      }
+    },
+    {
+      "timestamp": "2026-12-02T02:00:50+03:00",
+      "event": "gallery.editor_cleared",
+      "details": {
+        "mode": "text"
+      }
+    },
+    {
+      "timestamp": "2026-12-02T02:00:50+03:00",
+      "event": "gallery.add_media_clicked",
+      "details": {}
+    },
+    {
+      "timestamp": "2026-12-02T02:00:50+03:00",
+      "event": "gallery.modal_opened",
+      "details": {
+        "visible_modal_count": 1
+      }
+    },
+    {
+      "timestamp": "2026-12-02T02:00:50+03:00",
+      "event": "gallery.upload_tab_selected",
+      "details": {}
+    },
+    {
+      "timestamp": "2026-12-02T02:00:51+03:00",
+      "event": "gallery.files_submitted_to_wordpress",
+      "details": {
+        "input_count": 1
+      }
+    },
+    {
+      "timestamp": "2026-12-02T02:00:51+03:00",
+      "event": "gallery.upload_progress",
+      "details": {
+        "ready_files": 0,
+        "expected_files": 5,
+        "uploading_or_failed_rows": 0,
+        "ready_attachment_ids": [],
+        "uploading_rows": []
+      }
+    },
+    {
+      "timestamp": "2026-12-02T02:00:54+03:00",
+      "event": "gallery.upload_progress",
+      "details": {
+        "ready_files": 0,
+        "expected_files": 5,
+        "uploading_or_failed_rows": 0,
+        "ready_attachment_ids": [],
+        "uploading_rows": []
+      }
+    },
+    {
+      "timestamp": "2026-12-02T02:00:55+03:00",
+      "event": "gallery.upload_progress",
+      "details": {
+        "ready_files": 5,
+        "expected_files": 5,
+        "uploading_or_failed_rows": 0,
+        "ready_attachment_ids": [
+          "57589",
+          "57590",
+          "57591",
+          "57592",
+          "57593"
+        ],
+        "uploading_rows": []
+      }
+    },
+    {
+      "timestamp": "2026-12-02T02:00:55+03:00",
+      "event": "gallery.uploads_complete",
+      "details": {
+        "count": 5,
+        "attachment_ids": [
+          "57589",
+          "57590",
+          "57591",
+          "57592",
+          "57593"
+        ],
+        "states": {
+          "photo_01_457287487": "attachment details selected save-ready",
+          "photo_02_457287488": "attachment selected save-ready",
+          "photo_03_457287489": "attachment selected save-ready",
+          "photo_04_457287490": "attachment selected save-ready",
+          "photo_05_457287491": "attachment selected save-ready"
+        }
+      }
+    },
+    {
+      "timestamp": "2026-12-02T02:00:55+03:00",
+      "event": "gallery.gallery_tab_selected",
+      "details": {}
+    },
+    {
+      "timestamp": "2026-12-02T02:00:55+03:00",
+      "event": "gallery.gallery_view_attachments_resolved",
+      "details": {
+        "upload_stage_ids": [
+          "57589",
+          "57590",
+          "57591",
+          "57592",
+          "57593"
+        ],
+        "gallery_view_ids": [
+          "57589",
+          "57590",
+          "57591",
+          "57592",
+          "57593"
+        ],
+        "mapping": {
+          "photo_01_457287487": {
+            "id": "57589",
+            "aria": "photo_01_457287487",
+            "className": "attachment details selected save-ready"
+          },
+          "photo_02_457287488": {
+            "id": "57590",
+            "aria": "photo_02_457287488",
+            "className": "attachment selected save-ready"
+          },
+          "photo_03_457287489": {
+            "id": "57591",
+            "aria": "photo_03_457287489",
+            "className": "attachment selected save-ready"
+          },
+          "photo_04_457287490": {
+            "id": "57592",
+            "aria": "photo_04_457287490",
+            "className": "attachment selected save-ready"
+          },
+          "photo_05_457287491": {
+            "id": "57593",
+            "aria": "photo_05_457287491",
+            "className": "attachment selected save-ready"
+          }
+        }
+      }
+    },
+    {
+      "timestamp": "2026-12-02T02:00:55+03:00",
+      "event": "gallery.photo_selected",
+      "details": {
+        "index": 1,
+        "attachment_id": "57589",
+        "label": "photo_01_457287487"
+      }
+    },
+    {
+      "timestamp": "2026-12-02T02:00:55+03:00",
+      "event": "gallery.photo_selected",
+      "details": {
+        "index": 2,
+        "attachment_id": "57590",
+        "label": "photo_02_457287488"
+      }
+    },
+    {
+      "timestamp": "2026-12-02T02:00:55+03:00",
+      "event": "gallery.photo_selected",
+      "details": {
+        "index": 3,
+        "attachment_id": "57591",
+        "label": "photo_03_457287489"
+      }
+    },
+    {
+      "timestamp": "2026-12-02T02:00:55+03:00",
+      "event": "gallery.photo_selected",
+      "details": {
+        "index": 4,
+        "attachment_id": "57592",
+        "label": "photo_04_457287490"
+      }
+    },
+    {
+      "timestamp": "2026-12-02T02:00:55+03:00",
+      "event": "gallery.photo_selected",
+      "details": {
+        "index": 5,
+        "attachment_id": "57593",
+        "label": "photo_05_457287491"
+      }
+    },
+    {
+      "timestamp": "2026-12-02T02:00:56+03:00",
+      "event": "gallery.selection_verified",
+      "details": {
+        "selected_count": 5,
+        "selected_ids": [
+          "57589",
+          "57590",
+          "57591",
+          "57592",
+          "57593"
+        ]
+      }
+    },
+    {
+      "timestamp": "2026-12-02T02:00:56+03:00",
+      "event": "gallery.all_photos_selected",
+      "details": {
+        "expected_count": 5,
+        "columns": 3
+      }
+    },
+    {
+      "timestamp": "2026-12-02T02:00:56+03:00",
+      "event": "gallery.create_button_ready",
+      "details": {
+        "selected_expected": 5,
+        "selected_snapshot": {
+          "57589": {
+            "present": true,
+            "checked": "true",
+            "className": "attachment selection details selected save-ready"
+          },
+          "57590": {
+            "present": true,
+            "checked": "true",
+            "className": "attachment selection selected save-ready"
+          },
+          "57591": {
+            "present": true,
+            "checked": "true",
+            "className": "attachment selection selected save-ready"
+          },
+          "57592": {
+            "present": true,
+            "checked": "true",
+            "className": "attachment selection selected save-ready"
+          },
+          "57593": {
+            "present": true,
+            "checked": "true",
+            "className": "attachment selection selected save-ready"
+          }
+        },
+        "button_state": {
+          "visible": true,
+          "disabled": false,
+          "ariaDisabled": null,
+          "disabledAttribute": false,
+          "className": "button media-button button-primary button-large media-button-gallery",
+          "text": "Создать новую галерею",
+          "rect": {
+            "x": 1224.6875,
+            "y": 925,
+            "width": 169.3125,
+            "height": 32
+          }
+        }
+      }
+    },
+    {
+      "timestamp": "2026-12-02T02:00:57+03:00",
+      "event": "gallery.insert_screen_wait_timeout",
+      "details": {
+        "last_state": {
+          "create_button_count": 1,
+          "create_button_visible": true
+        }
+      }
+    },
+    {
+      "timestamp": "2026-12-02T02:00:57+03:00",
+      "event": "gallery.create_click_attempt",
+      "details": {
+        "attempt": 1,
+        "attempts": 4,
+        "strategy": "playwright_click",
+        "button_state": {
+          "visible": true,
+          "disabled": false,
+          "ariaDisabled": null,
+          "disabledAttribute": false,
+          "className": "button media-button button-primary button-large media-button-gallery",
+          "text": "Создать новую галерею",
+          "rect": {
+            "x": 1224.6875,
+            "y": 925,
+            "width": 169.3125,
+            "height": 32
+          }
+        }
+      }
+    },
+    {
+      "timestamp": "2026-12-02T02:00:57+03:00",
+      "event": "gallery.create_click_dispatched",
+      "details": {
+        "attempt": 1,
+        "strategy": "playwright_click"
+      }
+    },
+    {
+      "timestamp": "2026-12-02T02:00:57+03:00",
+      "event": "gallery.insert_screen_detected",
+      "details": {
+        "button_count": 1
+      }
+    },
+    {
+      "timestamp": "2026-12-02T02:00:57+03:00",
+      "event": "gallery.create_transition_confirmed",
+      "details": {
+        "attempt": 1
+      }
+    },
+    {
+      "timestamp": "2026-12-02T02:00:57+03:00",
+      "event": "gallery.insert_button_visible",
+      "details": {}
+    },
+    {
+      "timestamp": "2026-12-02T02:00:57+03:00",
+      "event": "gallery.columns_set",
+      "details": {
+        "columns": 3,
+        "selector": "select[data-setting=\"columns\"]"
+      }
+    },
+    {
+      "timestamp": "2026-12-02T02:00:57+03:00",
+      "event": "gallery.setting_set",
+      "details": {
+        "setting": "size",
+        "value": "full"
+      }
+    },
+    {
+      "timestamp": "2026-12-02T02:00:57+03:00",
+      "event": "gallery.setting_set",
+      "details": {
+        "setting": "link",
+        "value": "post"
+      }
+    },
+    {
+      "timestamp": "2026-12-02T02:00:57+03:00",
+      "event": "gallery.insert_clicked",
+      "details": {}
+    },
+    {
+      "timestamp": "2026-12-02T02:00:57+03:00",
+      "event": "gallery.completed",
+      "details": {
+        "shortcode": "[gallery ids=\"57589,57590,57591,57592,57593\" columns=\"3\" size=\"full\" link=\"post\"]",
+        "attachment_ids": [
+          "57589",
+          "57590",
+          "57591",
+          "57592",
+          "57593"
+        ],
+        "columns": 3
+      }
+    },
+    {
+      "timestamp": "2026-12-02T02:00:58+03:00",
+      "event": "wordpress.composing_post_content",
+      "details": {
+        "html_characters": 464,
+        "gallery_present": true,
+        "video_count": 0
+      }
+    },
+    {
+      "timestamp": "2026-12-02T02:00:58+03:00",
+      "event": "wordpress.post_content_filled",
+      "details": {
+        "html_characters": 464
+      }
+    },
+    {
+      "timestamp": "2026-12-02T02:00:58+03:00",
+      "event": "wordpress.category_set",
+      "details": {
+        "category": "Новости Движения"
+      }
+    },
+    {
+      "timestamp": "2026-12-02T02:00:58+03:00",
+      "event": "wordpress.tags_set",
+      "details": {
+        "hashtags": [
+          "#ВолонтерскаяРота"
+        ]
+      }
+    },
+    {
+      "timestamp": "2026-12-02T02:00:59+03:00",
+      "event": "wordpress.date_set",
+      "details": {
+        "published_at": "2026-11-29T16:44:00"
+      }
+    },
+    {
+      "timestamp": "2026-12-02T02:01:00+03:00",
+      "event": "wordpress.saving_draft",
+      "details": {}
+    },
+    {
+      "timestamp": "2026-12-02T02:01:15+03:00",
+      "event": "wordpress.draft_saved",
+      "details": {}
+    }
+  ],
+  "published_at": "2026-11-29T16:44:00",
+  "timezone": null,
+  "date_source": "vk_tooltip",
+  "title": "Сегодня все поздравления адресованы тем, кто дарит нам жизнь, окружает безусловной любовью, заботой и теплом. Тем, чья поддержка сопровождает нас на протяжении всей жизни. Сегодня наши главные слова благодарности - мамам!",
+  "text": "В честь Дня матери в Санкт-Петербурге, Калуге, Тамбове, Курске, Чеченской Республике и других регионах России добровольцы «Волонтерской Роты» провели масштабные праздничные флешмобы.\n\nАктивисты вышли на улицы, чтобы поздравить мам, подарить им улыбки и напомнить о том, как важно говорить самые теплые слова своим близким.",
+  "hashtags": [
+    "#ВолонтерскаяРота"
+  ],
+  "photos": [
+    {
+      "type": "photo",
+      "owner_id": -158520732,
+      "media_id": 457287487,
+      "order": 1,
+      "image_urls": [
+        {
+          "url": "https://sun9-69.vkuserphoto.ru/s/v1/ig2/ENR_GsOCA8aAzHKy_YCFzKrbNzkFLxuzLwrIBtnDzCZm-TJA063_2cQ8ejINY8AUPyz7kBUi7xaH6CbcNhO42EUR.jpg?quality=95&crop=0,0,1100,825&as=32x24,48x36,72x54,108x81,160x120,240x180,360x270,480x360,540x405,640x480,720x540,1080x810,1100x825&from=bu&u=xcXszi6fa99NGO_k175yfZB1AOFuVWnfHWfnOo_AxmM&cs=640x0",
+          "width": 0
+        }
+      ],
+      "download_status": "downloaded",
+      "downloaded_file": "C:\\Users\\McHomak\\Projects\\volrota_draft\\media\\-158520732_22607\\photo_01_457287487.jpg",
+      "downloaded_bytes": 164865
+    },
+    {
+      "type": "photo",
+      "owner_id": -158520732,
+      "media_id": 457287488,
+      "order": 2,
+      "image_urls": [
+        {
+          "url": "https://sun9-66.vkuserphoto.ru/s/v1/ig2/8taKRRihsr_rVZzj1VwX3BbteH3c373zqIkDOqoIGXe8TyDZcVhSzBH6Y6IUipMi3eUe1B4IL97vmtza0zKMYy9Q.jpg?quality=95&as=32x24,48x36,72x54,108x81,160x120,240x180,360x270,480x360,540x405,640x480,720x540,845x634&from=bu&u=qpxO4pR678Wi2Tdy1asQ4fA0tnUoRl6YlKwKvYzEUKU&cs=845x0",
+          "width": 0
+        }
+      ],
+      "download_status": "downloaded",
+      "downloaded_file": "C:\\Users\\McHomak\\Projects\\volrota_draft\\media\\-158520732_22607\\photo_02_457287488.jpg",
+      "downloaded_bytes": 333887
+    },
+    {
+      "type": "photo",
+      "owner_id": -158520732,
+      "media_id": 457287489,
+      "order": 3,
+      "image_urls": [
+        {
+          "url": "https://sun9-9.vkuserphoto.ru/s/v1/ig2/6BV7G7qRSGKWEOGtPuoghK-QaxivNS1bBAKLffHnmUlNjGGaGPjwLsQKB7OmBWcX3Rz3ooBaDoaqpulqrREvDEkI.jpg?quality=95&as=32x24,48x36,72x54,108x81,160x120,240x180,360x270,480x360,540x405,640x480,720x540,1080x810,1280x960&from=bu&u=3eEyX7OHUqdNhWYa9I7T3IpgqyLQjmE_ptiBrXG59Vo&cs=640x0",
+          "width": 0
+        }
+      ],
+      "download_status": "downloaded",
+      "downloaded_file": "C:\\Users\\McHomak\\Projects\\volrota_draft\\media\\-158520732_22607\\photo_03_457287489.jpg",
+      "downloaded_bytes": 150917
+    },
+    {
+      "type": "photo",
+      "owner_id": -158520732,
+      "media_id": 457287490,
+      "order": 4,
+      "image_urls": [
+        {
+          "url": "https://sun9-61.vkuserphoto.ru/s/v1/ig2/I13J16HWXIYJNYGsbc6e1YNskmys-3qbu1hfK5iDl_Eiyu4xa6U7JnF367TD211gnNvdPLQVxG0-A7lKiUShBdim.jpg?quality=95&as=32x24,48x36,72x54,108x81,160x120,240x180,360x270,480x360,540x405,640x480,720x540,1080x810,1280x960&from=bu&u=-a_iQTSOZuBKRU-nt-mn6acizd69Jp2-y906cS0fcXc&cs=640x0",
+          "width": 0
+        }
+      ],
+      "download_status": "downloaded",
+      "downloaded_file": "C:\\Users\\McHomak\\Projects\\volrota_draft\\media\\-158520732_22607\\photo_04_457287490.jpg",
+      "downloaded_bytes": 202126
+    },
+    {
+      "type": "photo",
+      "owner_id": -158520732,
+      "media_id": 457287491,
+      "order": 5,
+      "image_urls": [
+        {
+          "url": "https://sun9-6.vkuserphoto.ru/s/v1/ig2/PVwjClKD_GvDewpoEXl-ApMpnmwzUx8NrKi6tAaZFcOxvRxc2qhe0YKntBPrk2i2fzcs_BKYgKImkMffwLQOHDu3.jpg?quality=95&as=32x24,48x36,72x54,108x81,160x120,240x180,360x270,480x360,540x405,640x480,720x540,1080x810,1280x960&from=bu&u=ZQHb8VB-g9OVTz_xSpz6qT_CB2NKG-w4EMuePeJNCCo&cs=640x0",
+          "width": 0
+        }
+      ],
+      "download_status": "downloaded",
+      "downloaded_file": "C:\\Users\\McHomak\\Projects\\volrota_draft\\media\\-158520732_22607\\photo_05_457287491.jpg",
+      "downloaded_bytes": 159614
+    }
+  ],
+  "videos": [],
+  "is_repost": false,
+  "diagnostics": {
+    "text_selector_counts": {
+      "[data-testid=\"showmoretext\"]": 1,
+      "[data-testid=\"post-text\"]": 0,
+      ".wall_post_text": 0,
+      "div.vkit-W8pHpr": 1
+    },
+    "visible_text_blocks": 2,
+    "text_characters": 564,
+    "photo_dom_nodes": 0,
+    "image_elements_in_post": 9,
+    "photos_with_image_urls": 5,
+    "date_candidate_details": [
+      {
+        "source": "anchor.innerText",
+        "text": "2 д назад"
+      },
+      {
+        "source": "visible-tooltip:div",
+        "text": "29 ноя 2026, 16:44\n534 просмотра"
+      },
+      {
+        "source": "visible-tooltip:span",
+        "text": "29 ноя 2026, 16:44\n534 просмотра"
+      }
+    ],
+    "text_expansion_clicked": false,
+    "media_ids_found": 5
+  },
+  "photo_download": {
+    "downloaded": 5,
+    "failed_or_unavailable": 0,
+    "directory": "C:\\Users\\McHomak\\Projects\\volrota_draft\\media\\-158520732_22607"
+  },
+  "wordpress_category": "Новости Движения",
+  "wordpress_attachment_ids": [
+    "57589",
+    "57590",
+    "57591",
+    "57592",
+    "57593"
+  ],
+  "gallery_columns": 3,
+  "wordpress_featured_image_id": "57589"
+}

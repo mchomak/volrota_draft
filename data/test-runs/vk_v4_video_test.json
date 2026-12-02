@@ -1,0 +1,75 @@
+{
+  "source": "https://vk.ru/wall-158520732_22522",
+  "post_id": "-158520732_22522",
+  "published_at": "2026-11-01T13:01:00",
+  "published_date": "2026-11-01",
+  "timezone": null,
+  "title": "Активисты «Волонтерской Роты» и «Молодой Гвардии» Санкт-Петербурга развернули гигантский Государственный флаг России в центре города",
+  "text": "Напротив Законодательного собрания добровольцы развернули большой российский флаг. Акция состоялась в рамках закрытия IV Санкт-Петербургского межрегионального форума Всемирного русского народного собора «Российское образование как фундамент единства народа».\n\nПодробнее – смотрите в видео!\n\n#ВолонтерскаяРота\n#СанктПетербург",
+  "hashtags": [
+    "#ВолонтерскаяРота",
+    "#СанктПетербург"
+  ],
+  "photos": [],
+  "videos": [
+    {
+      "type": "video",
+      "owner_id": -158520732,
+      "media_id": 456243800,
+      "order": 1,
+      "embed_url_candidate": "https://vk.com/video_ext.php?oid=-158520732&id=456243800&autoplay=0",
+      "embed_html_candidate": "<iframe src=\"https://vk.com/video_ext.php?oid=-158520732&amp;id=456243800&amp;autoplay=0\" width=\"853\" height=\"480\" frameborder=\"0\" allow=\"encrypted-media; fullscreen; picture-in-picture\" allowfullscreen></iframe>",
+      "embed_verified": false
+    }
+  ],
+  "post_container_found": true,
+  "status": "success",
+  "errors": [],
+  "warnings": [
+    "Код встраивания видео сформирован как кандидат; его доступность отдельно не проверена."
+  ],
+  "diagnostics": {
+    "post_id_match_count": 1,
+    "data_post_id_attribute_match_count": 3,
+    "post_root_id": "post-158520732_22522",
+    "post_root_testid": "post",
+    "selector_counts": {
+      "[data-testid=\"showmoretext\"]": 1,
+      "[data-testid=\"post-text-hashtag\"]": 2,
+      "[data-testid=\"post_date_block_preview\"]": 1,
+      "[data-photo]": 0,
+      "[data-video]": 1
+    },
+    "date_candidate_count": 2,
+    "date_candidate_details": [
+      {
+        "source": "anchor.innerText",
+        "text": "1 ноя"
+      },
+      {
+        "source": "aria-describedby::r0:",
+        "text": "1 ноя 2026, 13:01\n540 просмотров"
+      },
+      {
+        "source": "visible-tooltip:div",
+        "text": "1 ноя 2026, 13:01\n540 просмотров"
+      },
+      {
+        "source": "visible-tooltip:span",
+        "text": "1 ноя 2026, 13:01\n540 просмотров"
+      }
+    ],
+    "text_expansion_clicked": false,
+    "text_selector_counts": {
+      "[data-testid=\"showmoretext\"]": 1,
+      "[data-testid=\"post-text\"]": 0,
+      ".wall_post_text": 0
+    },
+    "visible_text_blocks": 1,
+    "text_characters": 458,
+    "photo_dom_nodes": 0,
+    "image_elements_in_post": 6,
+    "photos_with_image_urls": 0,
+    "media_ids_found": 1
+  }
+}

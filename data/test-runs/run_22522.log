@@ -1,0 +1,11 @@
+[2026-12-02T02:00:15+03:00] wordpress.waiting_for_authorization
+[2026-12-02T02:00:18+03:00] wordpress.authorization_confirmed | {"url": "https://volrota.ru/wp-admin/edit.php"}
+[2026-12-02T02:00:19+03:00] wordpress.posts_list_opened | {"url": "https://volrota.ru/wp-admin/edit.php"}
+[2026-12-02T02:00:22+03:00] wordpress.new_post_editor_opened | {"url": "https://volrota.ru/wp-admin/post-new.php"}
+[2026-12-02T02:00:22+03:00] wordpress.title_filled | {"title": "Активисты «Волонтерской Роты» и «Молодой Гвардии» Санкт-Петербурга развернули гигантский Государственный флаг России в центре города"}
+[2026-12-02T02:00:22+03:00] wordpress.composing_post_content | {"html_characters": 562, "gallery_present": false, "video_count": 1}
+[2026-12-02T02:00:22+03:00] wordpress.post_content_filled | {"html_characters": 562}
+[2026-12-02T02:00:22+03:00] wordpress.category_set | {"category": "Новости Движения"}
+[2026-12-02T02:00:22+03:00] wordpress.tags_set | {"hashtags": ["#ВолонтерскаяРота", "#СанктПетербург"]}
+[2026-12-02T02:00:22+03:00] wordpress.date_set | {"published_at": "2026-11-01T13:01:00"}
+[2026-12-02T02:00:24+03:00] run.failed | {"stage": "wordpress.date_set", "error": "EOFError: EOF when reading a line"}

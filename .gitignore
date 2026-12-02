@@ -1,0 +1,9 @@
+.env
+.env.*
+!.env.example
+.venv/
+__pycache__/
+browser-profile/
+media/
+bulk_v12_*/
+.volrota_bulk.lock

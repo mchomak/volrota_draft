@@ -1,0 +1,158 @@
+{
+  "post_id": "-158520732_22522",
+  "source": "https://vk.ru/wall-158520732_22522",
+  "status": "failed",
+  "wordpress_status": "in_progress",
+  "errors": [
+    "EOFError: EOF when reading a line"
+  ],
+  "trace": [
+    {
+      "timestamp": "2026-12-02T02:00:15+03:00",
+      "event": "wordpress.waiting_for_authorization",
+      "details": {}
+    },
+    {
+      "timestamp": "2026-12-02T02:00:18+03:00",
+      "event": "wordpress.authorization_confirmed",
+      "details": {
+        "url": "https://volrota.ru/wp-admin/edit.php"
+      }
+    },
+    {
+      "timestamp": "2026-12-02T02:00:19+03:00",
+      "event": "wordpress.posts_list_opened",
+      "details": {
+        "url": "https://volrota.ru/wp-admin/edit.php"
+      }
+    },
+    {
+      "timestamp": "2026-12-02T02:00:22+03:00",
+      "event": "wordpress.new_post_editor_opened",
+      "details": {
+        "url": "https://volrota.ru/wp-admin/post-new.php"
+      }
+    },
+    {
+      "timestamp": "2026-12-02T02:00:22+03:00",
+      "event": "wordpress.title_filled",
+      "details": {
+        "title": "Активисты «Волонтерской Роты» и «Молодой Гвардии» Санкт-Петербурга развернули гигантский Государственный флаг России в центре города"
+      }
+    },
+    {
+      "timestamp": "2026-12-02T02:00:22+03:00",
+      "event": "wordpress.composing_post_content",
+      "details": {
+        "html_characters": 562,
+        "gallery_present": false,
+        "video_count": 1
+      }
+    },
+    {
+      "timestamp": "2026-12-02T02:00:22+03:00",
+      "event": "wordpress.post_content_filled",
+      "details": {
+        "html_characters": 562
+      }
+    },
+    {
+      "timestamp": "2026-12-02T02:00:22+03:00",
+      "event": "wordpress.category_set",
+      "details": {
+        "category": "Новости Движения"
+      }
+    },
+    {
+      "timestamp": "2026-12-02T02:00:22+03:00",
+      "event": "wordpress.tags_set",
+      "details": {
+        "hashtags": [
+          "#ВолонтерскаяРота",
+          "#СанктПетербург"
+        ]
+      }
+    },
+    {
+      "timestamp": "2026-12-02T02:00:22+03:00",
+      "event": "wordpress.date_set",
+      "details": {
+        "published_at": "2026-11-01T13:01:00"
+      }
+    },
+    {
+      "timestamp": "2026-12-02T02:00:24+03:00",
+      "event": "run.failed",
+      "details": {
+        "stage": "wordpress.date_set",
+        "error": "EOFError: EOF when reading a line"
+      }
+    }
+  ],
+  "published_at": "2026-11-01T13:01:00",
+  "timezone": null,
+  "date_source": "vk_tooltip",
+  "title": "Активисты «Волонтерской Роты» и «Молодой Гвардии» Санкт-Петербурга развернули гигантский Государственный флаг России в центре города",
+  "text": "Напротив Законодательного собрания добровольцы развернули большой российский флаг. Акция состоялась в рамках закрытия IV Санкт-Петербургского межрегионального форума Всемирного русского народного собора «Российское образование как фундамент единства народа».\n\nПодробнее – смотрите в видео!",
+  "hashtags": [
+    "#ВолонтерскаяРота",
+    "#СанктПетербург"
+  ],
+  "photos": [],
+  "videos": [
+    {
+      "type": "video",
+      "owner_id": -158520732,
+      "media_id": 456243800,
+      "order": 1,
+      "embed_url_candidate": "https://vk.com/video_ext.php?oid=-158520732&id=456243800&autoplay=0",
+      "embed_html_candidate": "<iframe src=\"https://vk.com/video_ext.php?oid=-158520732&amp;id=456243800&amp;autoplay=0\" width=\"853\" height=\"480\" frameborder=\"0\" allow=\"encrypted-media; fullscreen; picture-in-picture\" allowfullscreen></iframe>",
+      "embed_verified": false
+    }
+  ],
+  "is_repost": false,
+  "diagnostics": {
+    "text_selector_counts": {
+      "[data-testid=\"showmoretext\"]": 1,
+      "[data-testid=\"post-text\"]": 0,
+      ".wall_post_text": 0,
+      "div.vkit-W8pHpr": 1
+    },
+    "visible_text_blocks": 2,
+    "text_characters": 458,
+    "photo_dom_nodes": 0,
+    "image_elements_in_post": 6,
+    "photos_with_image_urls": 0,
+    "date_candidate_details": [
+      {
+        "source": "anchor.innerText",
+        "text": "1 ноя"
+      },
+      {
+        "source": "aria-describedby::r0:",
+        "text": "1 ноя 2026, 13:01\n544 просмотра"
+      },
+      {
+        "source": "visible-tooltip:div",
+        "text": "1 ноя 2026, 13:01\n544 просмотра"
+      },
+      {
+        "source": "visible-tooltip:span",
+        "text": "1 ноя 2026, 13:01\n544 просмотра"
+      }
+    ],
+    "text_expansion_clicked": false,
+    "media_ids_found": 1
+  },
+  "photo_download": {
+    "downloaded": 0,
+    "failed_or_unavailable": 0,
+    "directory": "C:\\Users\\McHomak\\Projects\\volrota_draft\\media\\-158520732_22522"
+  },
+  "last_stage": "wordpress.date_set",
+  "debug_artifacts": {
+    "screenshot": "C:\\Users\\McHomak\\Projects\\volrota_draft\\data\\test-runs\\run_22522_debug.png",
+    "dom_json": "C:\\Users\\McHomak\\Projects\\volrota_draft\\data\\test-runs\\run_22522_debug.json",
+    "traceback": "C:\\Users\\McHomak\\Projects\\volrota_draft\\data\\test-runs\\run_22522_traceback.txt"
+  }
+}

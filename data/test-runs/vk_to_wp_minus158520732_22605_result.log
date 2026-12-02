@@ -1,0 +1,4 @@
+[2026-12-01T06:18:40+03:00] wordpress.waiting_for_authorization
+[2026-12-01T06:18:51+03:00] wordpress.authorization_confirmed | {"url": "https://volrota.ru/wp-admin/edit.php"}
+[2026-12-01T06:18:51+03:00] wordpress.posts_list_opened | {"url": "https://volrota.ru/wp-admin/edit.php"}
+[2026-12-01T06:18:52+03:00] run.failed | {"stage": "wordpress.posts_list_opened", "error": "RuntimeError: Запись с таким заголовком уже существует. Чтобы избежать дубликата, новая запись не создавалась."}

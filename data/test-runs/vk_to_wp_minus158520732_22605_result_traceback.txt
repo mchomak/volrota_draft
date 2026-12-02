@@ -1,0 +1,6 @@
+Traceback (most recent call last):
+  File "C:\Users\McHomak\Projects\volrota_draft\volrota_vk_to_wp_v6.py", line 1927, in main
+    check_duplicate_title(page, data["title"])
+  File "C:\Users\McHomak\Projects\volrota_draft\volrota_vk_to_wp_v6.py", line 1567, in check_duplicate_title
+    raise RuntimeError(
+RuntimeError: Запись с таким заголовком уже существует. Чтобы избежать дубликата, новая запись не создавалась.

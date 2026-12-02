@@ -1,0 +1,39 @@
+{
+  "source": "https://vk.ru/wall-158520732_22522",
+  "post_id": "-158520732_22522",
+  "published_at": "2026-11-01T13:01:00",
+  "timezone": null,
+  "title": "Активисты «Волонтерской Роты» и «Молодой Гвардии» Санкт-Петербурга развернули гигантский Государственный флаг России в центре города",
+  "text": "Напротив Законодательного собрания добровольцы развернули большой российский флаг. Акция состоялась в рамках закрытия IV Санкт-Петербургского межрегионального форума Всемирного русского народного собора «Российское образование как фундамент единства народа».\n\nПодробнее – смотрите в видео!\n\n#ВолонтерскаяРота\n#СанктПетербург",
+  "hashtags": [
+    "#ВолонтерскаяРота",
+    "#СанктПетербург"
+  ],
+  "photos": [],
+  "videos": [
+    {
+      "type": "video",
+      "owner_id": -158520732,
+      "media_id": 456243800,
+      "order": 1
+    }
+  ],
+  "post_container_found": true,
+  "status": "success",
+  "errors": [],
+  "diagnostics": {
+    "post_id_match_count": 1,
+    "data_post_id_attribute_match_count": 3,
+    "post_root_id": "post-158520732_22522",
+    "post_root_testid": "post",
+    "selector_counts_within_post": {
+      "[data-testid=\"showmoretext\"]": 1,
+      ".wall_post_text": 0,
+      "[data-testid=\"post-text\"]": 0,
+      "[data-testid=\"post_date_block_preview\"]": 1,
+      "[data-video]": 1
+    },
+    "date_candidate_count": 2,
+    "text_block_count": 1
+  }
+}
