@@ -1,0 +1,13 @@
+# Only explicitly copied source files enter the build context.
+**
+!requirements.txt
+!requirements-service.txt
+!alembic.ini
+!volrota_bulk_v12.py
+!volrota_vk_to_wp_v6_4.py
+!volrota_sync/
+!volrota_sync/**
+!alembic/
+!alembic/**
+**/__pycache__/
+**/*.pyc

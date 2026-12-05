@@ -14,7 +14,7 @@ from urllib.parse import parse_qs, urlparse
 from playwright.sync_api import sync_playwright
 
 
-BASE = Path(__file__).resolve().parent
+BASE = Path(__file__).resolve().parent.parent
 DEFAULT_POST_URL = "https://vk.ru/wall-158520732_22522"
 OUTPUT = BASE / "vk_test_result_v3.json"
 MONTHS = {

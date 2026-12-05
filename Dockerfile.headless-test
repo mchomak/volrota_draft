@@ -1,0 +1,7 @@
+﻿FROM mcr.microsoft.com/playwright/python:v1.60.0-noble
+WORKDIR /app
+COPY --chown=pwuser:pwuser requirements.txt volrota_vk_to_wp_v6_4.py ./
+COPY --chown=pwuser:pwuser scripts/headless_probe.py ./scripts/headless_probe.py
+RUN pip install --no-cache-dir -r requirements.txt && mkdir -p /state && chown pwuser:pwuser /state
+USER pwuser
+ENTRYPOINT ["python", "scripts/headless_probe.py"]

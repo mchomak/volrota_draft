@@ -3,6 +3,14 @@
 !.env.example
 .venv/
 __pycache__/
+*.py[cod]
+.pytest_cache/
+data/cache/
+.autopilot/dashboard.html
+.autopilot/sync.py
+.autopilot/**/dashboard.html
+.autopilot/**/sync.py
+.autopilot/**/serve.*
 browser-profile/
 media/
 bulk_v12_*/

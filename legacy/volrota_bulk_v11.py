@@ -19,7 +19,7 @@ from html import unescape
 from collections import Counter
 import unicodedata
 
-BASE = Path(__file__).resolve().parent
+BASE = Path(__file__).resolve().parent.parent
 OWNER = '-158520732'
 COMMUNITY = 'https://vk.ru/volrota'
 DEFAULT_START = '2026-01-15'
@@ -901,6 +901,7 @@ def main():
         args.accept_existing = auto_accept_id(state)
         print('Автовосстановление: '+args.accept_existing,flush=True)
     print('Volrota Bulk V11: сохранение одним нажатием, ожидание до 90 с, проверка по ID черновика',flush=True)
+    sys.path.insert(0, str(BASE))
     import volrota_vk_to_wp_v6_4 as v
     if args.mode=='scan': return scan(v,folder,state,args.start,args.end,args.max_steps)
     return do_import(v,folder,state,args.start,args.end,args.limit,args.retry_uncertain,args.accept_existing,args.existing_url)

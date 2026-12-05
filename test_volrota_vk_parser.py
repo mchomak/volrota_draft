@@ -1,6 +1,6 @@
 import unittest
 
-from volrota_vk_test_v3 import (
+from legacy.volrota_vk_test_v3 import (
     build_result,
     clean_text,
     extract_hashtags,

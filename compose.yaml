@@ -1,0 +1,50 @@
+services:
+  db:
+    image: postgres:16
+    environment:
+      POSTGRES_DB: volrota
+      POSTGRES_USER: volrota
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U volrota -d volrota"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+  worker:
+    build: .
+    command: ["scheduler"]
+    init: true
+    shm_size: 1gb
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: ${DATABASE_URL:?Set DATABASE_URL in .env}
+      INITIAL_SCAN_FROM: ${INITIAL_SCAN_FROM:?Set INITIAL_SCAN_FROM in .env}
+      VK_COMMUNITY_URL: ${VK_COMMUNITY_URL:-https://vk.ru/volrota}
+      VK_OWNER_ID: ${VK_OWNER_ID:--158520732}
+      WP_BASE_URL: ${WP_BASE_URL:-https://volrota.ru}
+      WP_CATEGORY: ${WP_CATEGORY:-Новости Движения}
+      WP_WRITE_ENABLED: "false"
+      WP_BACKEND: ${WP_BACKEND:-browser}
+      BROWSER_PROFILE_DIR: ${BROWSER_PROFILE_DIR:-/data/browser-state}
+      BROWSER_TIMEOUT_SECONDS: ${BROWSER_TIMEOUT_SECONDS:-60}
+      MEDIA_DIR: ${MEDIA_DIR:-/data/media}
+      DIAGNOSTICS_DIR: ${DIAGNOSTICS_DIR:-/data/diagnostics}
+      INCLUDE_PHOTOS: ${INCLUDE_PHOTOS:-true}
+      INCLUDE_VIDEO: ${INCLUDE_VIDEO:-true}
+      APP_ENV: ${APP_ENV:-production}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+      BROWSER_MODE: ${BROWSER_MODE:-headless}
+      SYNC_INTERVAL_MINUTES: ${SYNC_INTERVAL_MINUTES:-60}
+      SYNC_TIMEZONE: ${SYNC_TIMEZONE:-Europe/Moscow}
+      RUN_ON_STARTUP: ${RUN_ON_STARTUP:-false}
+      LOOKBACK_HOURS: ${LOOKBACK_HOURS:-72}
+      MAX_POSTS_PER_RUN: ${MAX_POSTS_PER_RUN:-100}
+    volumes:
+      - worker-data:/data
+volumes:
+  postgres-data:
+  worker-data:

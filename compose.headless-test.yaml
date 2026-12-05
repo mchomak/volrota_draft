@@ -1,0 +1,13 @@
+﻿services:
+  probe:
+    build:
+      context: .
+      dockerfile: Dockerfile.headless-test
+    init: true
+    shm_size: 1gb
+    volumes:
+      - probe-profile:/state
+    entrypoint: ["python", "scripts/headless_probe.py"]
+    command: ["--help"]
+volumes:
+  probe-profile:

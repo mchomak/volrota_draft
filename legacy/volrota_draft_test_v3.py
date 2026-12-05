@@ -8,7 +8,7 @@ import sys
 
 from playwright.sync_api import sync_playwright, TimeoutError as PWTimeout
 
-BASE = Path(__file__).resolve().parent
+BASE = Path(__file__).resolve().parent.parent
 SITE = 'https://volrota.ru'
 MARK = 'ТЕСТ VOLROTA 22522'
 TITLE = ('[' + MARK + ' — НЕ ПУБЛИКОВАТЬ] '
