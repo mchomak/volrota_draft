@@ -32,3 +32,11 @@ def test_auth_redirect_and_visible_challenge_stop_even_with_profile_menu():
     page.url = "https://vk.ru/volrota"
     page.locator.return_value.first.is_visible.return_value = True
     assert vk_access(page) == "auth_required"
+
+
+def test_public_vk_feed_does_not_require_profile_menu():
+    from volrota_sync.browser import CHALLENGE, vk_access
+    page = MagicMock(url='https://vk.ru/volrota')
+    page.locator.return_value.first.is_visible.return_value = False
+    assert vk_access(page) == 'ok'
+    page.locator.assert_called_with(CHALLENGE)

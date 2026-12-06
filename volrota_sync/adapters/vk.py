@@ -4,11 +4,18 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 import re
 from urllib.parse import parse_qs, urlsplit
+from urllib.error import HTTPError
+from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 from ..browser import trusted_vk_url, vk_access
 
 _ID = re.compile(r'wall(-?\d+)_(\d+)/?\Z')
 _VIDEO_EMBED_HOSTS = {'vk.com', 'vk.ru', 'www.vk.com', 'www.vk.ru', 'vkvideo.ru'}
+
+
+class _NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
 
 
 def normalize_post_url(url: str, owner: int) -> str:
@@ -421,7 +428,7 @@ class VKAdapter:
             self.page.remove_listener('response', capture.observe)
 
     def photo(self, post, owner_id, media_id):
-        """Fetch one photo using the authenticated context; never expose its URL."""
+        """Fetch one photo using the current context; never expose its URL."""
         from ..media import MAX_IMAGE_BYTES, MediaError, PhotoAccessError, inspect_image
         for url in self.photo_urls.get((post, owner_id, media_id), []):
             if not isinstance(url, str):
@@ -430,24 +437,34 @@ class VKAdapter:
             host = (parsed.hostname or '').lower()
             if (parsed.scheme != 'https' or parsed.username or parsed.password or parsed.port not in (None, 443)
                     or not any(host == suffix or host.endswith('.' + suffix)
-                               for suffix in ('userapi.com', 'vkuser.net', 'vk-cdn.net'))):
+                               for suffix in ('userapi.com', 'vkuser.net', 'vk-cdn.net', 'vkuserphoto.ru'))):
                 continue
             try:
-                response = self.page.context.request.get(url, headers={'Referer': 'https://vk.ru/'},
-                                                         timeout=30000, max_redirects=0)
-                if response.status in (401, 403, 429):
-                    raise PhotoAccessError('auth_required' if response.status == 401 else 'access_restricted')
-                if response.status != 200:
-                    continue
-                headers = response.headers
-                length = headers.get('content-length')
-                if length is not None:
-                    if not length.isdecimal() or int(length) > MAX_IMAGE_BYTES:
+                # APIRequestContext buffers the entire response before body() can be
+                # inspected. Stream instead, with only cookies scoped to this URL.
+                cookies = self.page.context.cookies([url])
+                values = [(c['name'], c['value']) for c in cookies]
+                if any(any(ch in str(part) for ch in '\r\n;') for pair in values for part in pair):
+                    raise MediaError('invalid cookie')
+                headers = {'Referer': 'https://vk.ru/'}
+                if values:
+                    headers['Cookie'] = '; '.join(f'{name}={value}' for name, value in values)
+                request = Request(url, headers=headers)
+                with build_opener(_NoRedirect()).open(request, timeout=30) as response:
+                    if response.status != 200:
                         continue
-                    length = int(length)
-                body = response.body()
-                details = inspect_image(body, headers.get('content-type', ''), length)
+                    length = response.headers.get('content-length')
+                    if length is not None:
+                        if not length.isdecimal() or int(length) > MAX_IMAGE_BYTES:
+                            continue
+                        length = int(length)
+                    body = response.read(MAX_IMAGE_BYTES + 1)
+                    details = inspect_image(body, response.headers.get('content-type', ''), length)
                 return body, details
+            except HTTPError as exc:
+                exc.close()
+                if exc.code in (401, 403, 429):
+                    raise PhotoAccessError('auth_required' if exc.code == 401 else 'access_restricted') from None
             except PhotoAccessError:
                 raise
             except Exception:

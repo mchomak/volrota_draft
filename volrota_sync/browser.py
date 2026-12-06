@@ -53,7 +53,8 @@ def vk_access(page):
         return 'auth_required'
     if page.locator(CHALLENGE).first.is_visible():
         return 'auth_required'
-    return 'ok' if page.locator(VK_PROFILE).first.is_visible() else 'auth_required'
+    # Public community feeds and posts can be read without a signed-in profile.
+    return 'ok'
 
 
 def check_authorization(settings, service, *, setup=False):
@@ -68,6 +69,8 @@ def check_authorization(settings, service, *, setup=False):
         while True:
             if service == 'vk':
                 status = vk_access(page)
+                if status == 'ok' and not page.locator(VK_PROFILE).first.is_visible():
+                    status = 'auth_required'
             else:
                 u, target = urlsplit(page.url), urlsplit(url)
                 confirmed = (u.scheme == target.scheme and u.netloc == target.netloc

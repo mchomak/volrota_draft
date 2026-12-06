@@ -81,20 +81,26 @@ def test_untrusted_or_restricted_api_player_remains_a_candidate(player, flags):
     assert 'hidden' not in repr(result)
 
 
-def test_photo_rejects_bad_response_without_exposing_url():
+def test_photo_rejects_bad_response_without_exposing_url(monkeypatch):
     from unittest.mock import Mock
+    from volrota_sync.adapters import vk
     from volrota_sync.media import MediaError
     import pytest
     page = Mock()
     response = Mock(status=200, headers={'content-type': 'text/html', 'content-length': '13'})
-    response.body.return_value = b'<html></html>'
-    page.context.request.get.return_value = response
+    response.read.return_value = b'<html></html>'
+    response.__enter__ = Mock(return_value=response)
+    response.__exit__ = Mock(return_value=False)
+    opener = Mock()
+    opener.open.return_value = response
+    monkeypatch.setattr(vk, 'build_opener', lambda *args: opener)
+    page.context.cookies.return_value = []
     adapter = VKAdapter(page=page)
     adapter.photo_urls[('vk:-1_5', -1, 2)] = ['https://sun.userapi.com/photo?token=secret']
     with pytest.raises(MediaError) as error:
         adapter.photo('vk:-1_5', -1, 2)
     assert 'secret' not in str(error.value)
-    assert page.context.request.get.call_args.kwargs['max_redirects'] == 0
+    assert opener.open.call_count == 1
 
 
 def test_photo_rejects_untrusted_host_without_request():
@@ -187,14 +193,94 @@ def test_dom_post_without_date_retains_content_for_review():
     assert 'embed_url' not in video
 
 
-def test_photo_authorization_failure_is_not_treated_as_missing():
+def test_photo_authorization_failure_is_not_treated_as_missing(monkeypatch):
     from unittest.mock import Mock
+    from urllib.error import HTTPError
+    from volrota_sync.adapters import vk
     from volrota_sync.media import PhotoAccessError
     import pytest
     page = Mock()
-    page.context.request.get.return_value = Mock(status=401)
+    page.context.cookies.return_value = []
+    opener = Mock()
+    opener.open.side_effect = HTTPError('https://sun.userapi.com/photo', 401, '', {}, None)
+    monkeypatch.setattr(vk, 'build_opener', lambda *args: opener)
     adapter = VKAdapter(page=page)
     adapter.photo_urls[('vk:-1_5', -1, 2)] = ['https://sun.userapi.com/photo']
     with pytest.raises(PhotoAccessError) as error:
         adapter.photo('vk:-1_5', -1, 2)
     assert error.value.status == 'auth_required'
+
+
+def test_photo_download_accepts_vkuserphoto_cdn(monkeypatch):
+    from unittest.mock import MagicMock, Mock
+    from volrota_sync.adapters import vk
+    from tests.test_service_media import png_bytes
+    body = png_bytes()
+    page = Mock()
+    response = MagicMock(status=200, headers={'content-type': 'image/png', 'content-length': str(len(body))})
+    response.read.return_value = body
+    response.__enter__.return_value = response
+    opener = Mock()
+    opener.open.return_value = response
+    monkeypatch.setattr(vk, 'build_opener', lambda *args: opener)
+    page.context.cookies.return_value = []
+    adapter = VKAdapter(page=page)
+    adapter.photo_urls[('vk:-1_5', -1, 2)] = ['https://sun9-16.vkuserphoto.ru/image?access=private']
+    actual, details = adapter.photo('vk:-1_5', -1, 2)
+    assert actual == body
+    assert details.size == len(body)
+
+
+def test_photo_stream_stops_at_maximum_even_if_length_lies(monkeypatch):
+    from io import BytesIO
+    from unittest.mock import Mock
+    from volrota_sync.adapters import vk
+    from volrota_sync.media import MediaError
+
+    monkeypatch.setattr('volrota_sync.media.MAX_IMAGE_BYTES', 8)
+    class Response(BytesIO):
+        def close(self):
+            self.consumed = self.tell()
+            super().close()
+    response = Response(b'0123456789abcdef')
+    response.status = 200
+    response.headers = {'content-type': 'image/png', 'content-length': '8'}
+    opener = Mock()
+    opener.open.return_value = response
+    monkeypatch.setattr(vk, 'build_opener', lambda *args: opener)
+    page = Mock()
+    page.context.cookies.return_value = []
+    adapter = VKAdapter(page=page)
+    adapter.photo_urls[('vk:-1_5', -1, 2)] = ['https://sun.userapi.com/photo']
+    with pytest.raises(MediaError):
+        adapter.photo('vk:-1_5', -1, 2)
+    assert response.consumed == 9
+
+
+def test_photo_stream_uses_only_url_scoped_cookies_and_blocks_redirects(monkeypatch):
+    from io import BytesIO
+    from unittest.mock import Mock
+    from volrota_sync.adapters import vk
+    from tests.test_service_media import png_bytes
+
+    body = png_bytes()
+    response = BytesIO(body)
+    response.status = 200
+    response.headers = {'content-type': 'image/png', 'content-length': str(len(body))}
+    opener = Mock()
+    opener.open.return_value = response
+    redirect_handlers = []
+    def build(handler):
+        redirect_handlers.append(handler)
+        return opener
+    monkeypatch.setattr(vk, 'build_opener', build)
+    page = Mock()
+    page.context.cookies.return_value = [{'name': 'session', 'value': 'private'}]
+    adapter = VKAdapter(page=page)
+    url = 'https://sun.userapi.com/photo'
+    adapter.photo_urls[('vk:-1_5', -1, 2)] = [url]
+    assert adapter.photo('vk:-1_5', -1, 2)[0] == body
+    page.context.cookies.assert_called_once_with([url])
+    request = opener.open.call_args.args[0]
+    assert request.get_header('Cookie') == 'session=private'
+    assert redirect_handlers[0].redirect_request(request, None, 302, '', {}, 'https://evil.example') is None
