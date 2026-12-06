@@ -219,3 +219,42 @@ def test_verify_accepts_title_only_post_with_empty_body():
     site.rows = [saved]
     assert site.adapter().verify(81, data)['verified'] is True
     assert all(call[0] == 'GET' for call in site.calls)
+
+def test_exact_match_is_rechecked_by_id_before_recording_metadata(monkeypatch):
+    site = FixtureWP()
+    adapter = site.adapter()
+    monkeypatch.setattr(adapter, 'find', lambda *args: __import__('volrota_sync.adapters.wordpress', fromlist=['DuplicateResult']).DuplicateResult('match', 81))
+    monkeypatch.setattr(adapter, '_session', lambda: 'nonce')
+    data = {'id': 81, 'status': 'publish', 'content': {'raw': MARKER}, 'link': 'https://wp.example/notice/', 'date_gmt': '2026-11-28T15:00:00'}
+    monkeypatch.setattr(adapter, '_get', lambda *args, **kwargs: (data, {}))
+    result = adapter.find_exact(KEY)
+    assert (result.status, result.wp_id, result.wp_status, result.wp_url) == ('match', 81, 'publish', 'https://wp.example/notice/')
+    assert result.published_at.isoformat() == '2026-11-28T15:00:00+00:00'
+    data['content']['raw'] = 'edited'
+    assert adapter.find_exact(KEY).status == 'uncertain'
+
+def test_incidental_vk_link_is_not_source_evidence_even_when_label_says_source(monkeypatch):
+    site = FixtureWP()
+    site.rows = [row(3, 'draft', 'Edited', '<a href="https://vk.ru/wall-158520732_7">Source</a>')]
+    adapter = site.adapter()
+    assert adapter.find(KEY, 'News').status == 'uncertain'
+    monkeypatch.setattr(adapter, '_session', lambda: 'nonce')
+    data = {'id': 3, 'status': 'draft', 'content': {'raw': site.rows[0]['content']['raw']}, 'link': 'https://wp.example/news/'}
+    monkeypatch.setattr(adapter, '_get', lambda *args, **kwargs: (data, {}))
+    monkeypatch.setattr(adapter, 'find', lambda *args: __import__('volrota_sync.adapters.wordpress', fromlist=['DuplicateResult']).DuplicateResult('match', 3))
+    assert adapter.find_exact(KEY).status == 'uncertain'
+
+
+def test_proven_marker_remains_valid_with_incidental_other_vk_link():
+    site = FixtureWP()
+    site.rows = [row(3, 'draft', 'Edited', MARKER + '<a href="https://vk.ru/wall-158520732_8">related post</a>')]
+    assert site.adapter().find(KEY, 'News').status == 'match'
+
+
+def test_source_links_require_trusted_unambiguous_identity():
+    site = FixtureWP()
+    for content in ('<a href="https://vk.ru.evil.example/wall-158520732_7">x</a>',
+                    '<a href="https://vk.ru/wall-158520732_7?other=1">x</a>',
+                    '<a href="https://vk.ru/wall-158520732_7">x</a><a href="https://vk.ru/wall-158520732_8">y</a>'):
+        site.rows = [row(3, 'draft', 'Edited', content)]
+        assert site.adapter().find(KEY, 'News').status != 'match'

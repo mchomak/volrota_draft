@@ -537,3 +537,198 @@ def test_extract_one_reports_downloads_before_authorization_failure(store, tmp_p
     assert result['downloaded'] == 1
     assert result['failed'] == 1
     assert result['photos'] == 2
+
+def test_explicit_anchor_does_not_infer_old_checkpoint_and_preserves_identity(store):
+    from volrota_sync.adapters.vk import ScanObservation
+    from volrota_sync.models import SyncAnchor
+    stamp = datetime(2026, 10, 1, tzinfo=timezone.utc)
+    observation = ScanObservation('vk:-1_1', 'https://vk.ru/wall-1_1', stamp)
+    assert store.anchor() is None
+    store.initialize_anchor(observation)
+    assert store.anchor() == observation
+    with pytest.raises(ValueError):
+        store.initialize_anchor(ScanObservation('vk:-1_2', 'https://vk.ru/wall-1_2', stamp))
+    with store.db.session() as s:
+        assert len(s.scalars(select(SyncAnchor)).all()) == 1
+
+def test_reconciliation_saves_gap_and_anchor_atomically(store):
+    from uuid import uuid4
+    from volrota_sync.adapters.vk import ScanObservation
+    from volrota_sync.models import SyncAnchor, ScanReconciliation, SyncRun, WpMapping
+    dates = [datetime(2026, 10, 1, tzinfo=timezone.utc), datetime(2026, 11, 28, tzinfo=timezone.utc), datetime(2026, 12, 1, tzinfo=timezone.utc), datetime(2026, 12, 2, tzinfo=timezone.utc)]
+    observations = [ScanObservation(f'vk:-1_{i}', f'https://vk.ru/wall-1_{i}', date) for i, date in enumerate(dates, 1)]
+    store.settings.wp_base_url = 'https://example.org'
+    store.initialize_anchor(observations[0])
+    store.discover([o.key for o in observations])
+    with store.db.session() as s:
+        run = SyncRun(trigger='manual', browser_mode='headless', status='running'); s.add(run); s.flush(); run_id = run.id
+        ids = {}
+        for post in s.scalars(select(SourcePost)).all():
+            if post.post_id != 3:
+                mapping = WpMapping(source_post_id=post.id, target_site='https://example.org', wp_post_id=post.post_id, status='done', intent_id=uuid4(), remote_marker=f'vk:-1_{post.post_id}', verified_at=dates[0])
+                s.add(mapping); s.flush(); ids[post.post_id] = mapping.id
+    from volrota_sync.adapters.vk import ScanResult
+    scan = ScanResult(tuple(o.key for o in observations), True, 'anchor reached', observations=tuple(observations), reached_anchor='vk:-1_1')
+    checks = {f'vk:-1_{i}': ('match', ids[i]) if i != 3 else ('absent', None) for i in range(1, 5)}
+    broken = dict(checks); broken['vk:-1_4'] = ('match', 999999)
+    with pytest.raises(ValueError):
+        store.commit_reconciliation(run_id, datetime(2026, 12, 3, tzinfo=timezone.utc), scan, broken)
+    assert store.anchor().key == 'vk:-1_1'
+    with store.db.session() as s:
+        assert s.scalars(select(ScanReconciliation)).all() == []
+    store.commit_reconciliation(run_id, datetime(2026, 12, 3, tzinfo=timezone.utc), scan, checks)
+    assert store.anchor().key == 'vk:-1_2'
+    with store.db.session() as s:
+        assert len(s.scalars(select(ScanReconciliation)).all()) == 4
+        assert s.scalar(select(SyncAnchor)).last_complete_scan_at == datetime(2026, 12, 3, tzinfo=timezone.utc)
+
+def test_incomplete_feed_keeps_proven_dates_and_rejects_conflicts_atomically(store):
+    from volrota_sync.adapters.vk import ScanObservation
+    from datetime import timedelta
+    stamp = datetime(2026, 10, 1, tzinfo=timezone.utc)
+    store.discover(['vk:-1_1', 'vk:-1_2'])
+    first = ScanObservation('vk:-1_1', 'https://vk.ru/wall-1_1', stamp)
+    second = ScanObservation('vk:-1_2', 'https://vk.ru/wall-1_2', stamp)
+    store.record_observations([first])
+    with pytest.raises(ValueError):
+        store.record_observations([second, ScanObservation(first.key, first.url, stamp + timedelta(seconds=1))])
+    with store.db.session() as s:
+        posts = {p.post_id: p for p in s.scalars(select(SourcePost)).all()}
+        assert posts[1].source_published_at == stamp
+        assert posts[2].source_published_at is None
+
+def test_exact_marker_link_is_saved_with_reconciliation_in_one_transaction(store):
+    from volrota_sync.adapters.vk import ScanObservation, ScanResult
+    from volrota_sync.adapters.wordpress import ExactResult
+    from volrota_sync.models import SyncRun, WpMapping, SyncAnchor
+    stamp = datetime(2026, 10, 1, tzinfo=timezone.utc)
+    store.settings.wp_base_url = 'https://example.org'
+    observation = ScanObservation('vk:-1_1', 'https://vk.ru/wall-1_1', stamp)
+    store.initialize_anchor(observation)
+    with store.db.session() as s:
+        run = SyncRun(trigger='manual', browser_mode='headless', status='running'); s.add(run); s.flush(); run_id = run.id
+    scan = ScanResult((observation.key,), True, '', observations=(observation,), reached_anchor=observation.key)
+    exact = ExactResult('match', 9, 'publish', 'https://example.org/news/', stamp, source_key=observation.key, identity_method='source_marker')
+    store.commit_reconciliation(run_id, datetime(2026, 12, 1, tzinfo=timezone.utc), scan, {observation.key: ('match', exact)})
+    with store.db.session() as s:
+        mapping = s.scalar(select(WpMapping)); anchor = s.scalar(select(SyncAnchor))
+        assert (mapping.wp_post_id, mapping.wp_url, mapping.status) == (9, 'https://example.org/news/', 'matched')
+        assert mapping.verification['identity_method'] == 'source_marker'
+        assert anchor.wp_mapping_id == mapping.id
+        assert anchor.latest_published_mapping_id == mapping.id
+        assert anchor.latest_published_at == stamp
+
+@pytest.mark.parametrize('stored_wp_id,post_status', [(None, 'wp_uncertain'), (8, 'discovered'), (9, 'discovered')])
+def test_exact_match_does_not_replace_unverified_mapping(store, stored_wp_id, post_status):
+    from uuid import uuid4
+    from volrota_sync.adapters.vk import ScanObservation, ScanResult
+    from volrota_sync.adapters.wordpress import ExactResult
+    from volrota_sync.models import ScanReconciliation, SyncRun, WpMapping
+    stamp = datetime(2026, 10, 1, tzinfo=timezone.utc)
+    store.settings.wp_base_url = 'https://example.org'
+    observation = ScanObservation('vk:-1_1', 'https://vk.ru/wall-1_1', stamp)
+    store.initialize_anchor(observation)
+    with store.db.session() as s:
+        post = s.scalar(select(SourcePost)); post.status = post_status
+        mapping = WpMapping(source_post_id=post.id, target_site='https://example.org', wp_post_id=stored_wp_id,
+                            status='writing', intent_id=uuid4(), remote_marker=observation.key)
+        run = SyncRun(trigger='manual', browser_mode='headless', status='running'); s.add_all([mapping, run]); s.flush()
+        run_id, mapping_id, intent_id = run.id, mapping.id, mapping.intent_id
+    scan = ScanResult((observation.key,), True, '', observations=(observation,), reached_anchor=observation.key)
+    exact = ExactResult('match', 9, 'draft', 'https://example.org/news/', source_key=observation.key)
+    store.commit_reconciliation(run_id, datetime(2026, 12, 1, tzinfo=timezone.utc), scan, {observation.key: ('match', exact)})
+    with store.db.session() as s:
+        mappings = s.scalars(select(WpMapping)).all()
+        assert len(mappings) == 1
+        assert (mappings[0].id, mappings[0].intent_id, mappings[0].wp_post_id, mappings[0].status) == (mapping_id, intent_id, stored_wp_id, 'writing')
+        reconciliation = s.scalar(select(ScanReconciliation))
+        assert reconciliation.result == 'uncertain'
+        assert reconciliation.reason
+    assert store.anchor().key == observation.key
+
+def test_reconciliation_saves_uncertainty_reason(store):
+    from volrota_sync.adapters.vk import ScanObservation, ScanResult
+    from volrota_sync.models import ScanReconciliation, SyncRun
+    stamp = datetime(2026, 10, 1, tzinfo=timezone.utc)
+    store.settings.wp_base_url = 'https://example.org'
+    observation = ScanObservation('vk:-1_1', 'https://vk.ru/wall-1_1', stamp)
+    store.initialize_anchor(observation)
+    with store.db.session() as s:
+        run = SyncRun(trigger='manual', browser_mode='headless', status='running'); s.add(run); s.flush(); run_id = run.id
+    scan = ScanResult((observation.key,), True, '', observations=(observation,), reached_anchor=observation.key)
+    store.commit_reconciliation(run_id, datetime(2026, 12, 1, tzinfo=timezone.utc), scan,
+                                {observation.key: ('uncertain', None, 'incomplete WordPress collection')})
+    with store.db.session() as s:
+        row = s.scalar(select(ScanReconciliation))
+        assert row.result == 'uncertain'
+        assert row.reason == 'incomplete WordPress collection'
+
+def test_exact_match_to_another_sources_wordpress_id_stays_uncertain(store):
+    from uuid import uuid4
+    from volrota_sync.adapters.vk import ScanObservation, ScanResult
+    from volrota_sync.adapters.wordpress import ExactResult
+    from volrota_sync.models import ScanReconciliation, SyncRun, WpMapping
+    stamp = datetime(2026, 10, 1, tzinfo=timezone.utc)
+    store.settings.wp_base_url = 'https://example.org'
+    observation = ScanObservation('vk:-1_1', 'https://vk.ru/wall-1_1', stamp)
+    store.initialize_anchor(observation)
+    store.discover(['vk:-1_2'])
+    with store.db.session() as s:
+        other = s.scalar(select(SourcePost).where(SourcePost.post_id == 2))
+        mapping = WpMapping(source_post_id=other.id, target_site='https://example.org', wp_post_id=9,
+                            status='done', verified_at=stamp, intent_id=uuid4(), remote_marker='vk:-1_2')
+        run = SyncRun(trigger='manual', browser_mode='headless', status='running'); s.add_all([mapping, run]); s.flush(); run_id = run.id
+    scan = ScanResult((observation.key,), True, '', observations=(observation,), reached_anchor=observation.key)
+    exact = ExactResult('match', 9, 'draft', 'https://example.org/news/', source_key=observation.key)
+    result = store.commit_reconciliation(run_id, datetime(2026, 12, 1, tzinfo=timezone.utc), scan, {observation.key: ('match', exact)})
+    assert result == {observation.key: 'uncertain'}
+    with store.db.session() as s:
+        assert len(s.scalars(select(WpMapping)).all()) == 1
+        row = s.scalar(select(ScanReconciliation))
+        assert row.result == 'uncertain' and row.reason
+
+def test_old_incidental_link_mapping_is_not_reused_as_verified(store):
+    from uuid import uuid4
+    from volrota_sync.adapters.vk import ScanObservation, ScanResult
+    from volrota_sync.models import ScanReconciliation, SyncRun, WpMapping
+    stamp = datetime(2026, 10, 1, tzinfo=timezone.utc)
+    store.settings.wp_base_url = 'https://example.org'
+    observation = ScanObservation('vk:-1_1', 'https://vk.ru/wall-1_1', stamp)
+    store.initialize_anchor(observation)
+    with store.db.session() as s:
+        post = s.scalar(select(SourcePost))
+        mapping = WpMapping(source_post_id=post.id, target_site='https://example.org', wp_post_id=9,
+                            status='matched', verified_at=stamp, intent_id=uuid4(), remote_marker=observation.key,
+                            verification={'identity_method': 'source_link'})
+        run = SyncRun(trigger='manual', browser_mode='headless', status='running'); s.add_all([mapping, run]); s.flush()
+        run_id, mapping_id = run.id, mapping.id
+    assert store.verified_mapping_ids([observation.key]) == {}
+    scan = ScanResult((observation.key,), True, '', observations=(observation,), reached_anchor=observation.key)
+    result = store.commit_reconciliation(run_id, datetime(2026, 12, 1, tzinfo=timezone.utc), scan, {observation.key: ('match', mapping_id)})
+    assert result == {observation.key: 'uncertain'}
+    with store.db.session() as s:
+        assert s.get(WpMapping, mapping_id).verification['identity_method'] == 'source_link'
+        row = s.scalar(select(ScanReconciliation))
+        assert row.result == 'uncertain' and row.reason
+
+def test_old_link_based_anchor_blocks_use_and_reconciliation(store):
+    from uuid import uuid4
+    from volrota_sync.adapters.vk import ScanObservation, ScanResult
+    from volrota_sync.models import SyncAnchor, SyncRun, WpMapping
+    stamp = datetime(2026, 10, 1, tzinfo=timezone.utc)
+    store.settings.wp_base_url = 'https://example.org'
+    observation = ScanObservation('vk:-1_1', 'https://vk.ru/wall-1_1', stamp)
+    store.initialize_anchor(observation)
+    with store.db.session() as s:
+        post = s.scalar(select(SourcePost))
+        mapping = WpMapping(source_post_id=post.id, target_site='https://example.org', wp_post_id=9,
+                            status='matched', verified_at=stamp, intent_id=uuid4(), remote_marker=observation.key,
+                            verification={'identity_method': 'source_link'})
+        run = SyncRun(trigger='manual', browser_mode='headless', status='running'); s.add_all([mapping, run]); s.flush()
+        s.scalar(select(SyncAnchor)).wp_mapping_id = mapping.id
+        run_id = run.id
+    with pytest.raises(ValueError, match='operator review'):
+        store.anchor()
+    scan = ScanResult((observation.key,), True, '', observations=(observation,), reached_anchor=observation.key)
+    with pytest.raises(ValueError, match='operator review'):
+        store.commit_reconciliation(run_id, datetime(2026, 12, 1, tzinfo=timezone.utc), scan, {observation.key: ('uncertain', None)})

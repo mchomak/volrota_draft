@@ -23,6 +23,7 @@ services:
     environment:
       DATABASE_URL: ${DATABASE_URL:?Set DATABASE_URL in .env}
       INITIAL_SCAN_FROM: ${INITIAL_SCAN_FROM:?Set INITIAL_SCAN_FROM in .env}
+      INITIAL_SCAN_ANCHOR_URL: ${INITIAL_SCAN_ANCHOR_URL:?Set INITIAL_SCAN_ANCHOR_URL in .env}
       VK_COMMUNITY_URL: ${VK_COMMUNITY_URL:-https://vk.ru/volrota}
       VK_OWNER_ID: ${VK_OWNER_ID:--158520732}
       WP_BASE_URL: ${WP_BASE_URL:-https://volrota.ru}

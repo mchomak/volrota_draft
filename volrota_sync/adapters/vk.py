@@ -36,11 +36,20 @@ def normalize_post_url(url: str, owner: int) -> str:
 
 
 @dataclass(frozen=True)
+class ScanObservation:
+    key: str
+    url: str
+    published_at: datetime
+
+
+@dataclass(frozen=True)
 class ScanResult:
     posts: tuple[str, ...]
     complete: bool
     reason: str
     stop_status: str | None = None
+    observations: tuple[ScanObservation, ...] = ()
+    reached_anchor: str | None = None
 
 
 @dataclass(frozen=True)
@@ -233,16 +242,7 @@ class _WallInventory:
             self.positions[position] = key
             self.dates[key] = stamp
             if self.start <= stamp < self.end:
-                self.posts[key] = _api_extraction(item, stamp)
-                for attachment in item.get('attachments', []):
-                    if not isinstance(attachment, dict) or attachment.get('type') != 'photo':
-                        continue
-                    photo = attachment.get('photo') or {}
-                    sizes = photo.get('sizes') or []
-                    if isinstance(sizes, list):
-                        sizes = [size for size in sizes if isinstance(size, dict) and isinstance(size.get('url'), str)]
-                        sizes.sort(key=lambda size: (size.get('width') or 0) * (size.get('height') or 0), reverse=True)
-                        self.photo_urls[(key, photo.get('owner_id'), photo.get('id'))] = [size['url'] for size in sizes]
+                self.posts[key] = stamp
 
     def complete(self, visible):
         return (not self.inconsistent and self.total is not None and self.total == len(self.positions)
@@ -332,6 +332,7 @@ class VKAdapter:
         if start.utcoffset() is None or end.utcoffset() is None or start >= end:
             raise ValueError('Scan interval must contain ordered aware datetimes')
         self.cache = {}
+        self.photo_urls = {}
         if self.page is None:
             return ScanResult((), False, 'VK browser backend unavailable')
         from legacy.volrota_bulk_v12 import SCAN_JS
@@ -339,6 +340,11 @@ class VKAdapter:
         visible = set()
         def found():
             return tuple(sorted(set(inventory.posts) | (visible - inventory.dates.keys())))
+        def result(posts, complete, reason, stop_status=None):
+            observations = tuple(ScanObservation(key, 'https://vk.ru/wall' + key[3:], stamp)
+                                 for key, stamp in sorted(inventory.posts.items(),
+                                     key=lambda pair: (pair[1], int(pair[0].split('_')[1]))))
+            return ScanResult(posts, complete, reason, stop_status, observations)
         self.page.on('response', inventory.observe)
         try:
             response = self.page.goto(self.community_url, wait_until='domcontentloaded')
@@ -348,11 +354,11 @@ class VKAdapter:
             idle = 0
             for step in range(self.max_steps):
                 if vk_access(self.page) != 'ok':
-                    return ScanResult(found(), False, 'VK authorization or challenge requires operator', 'auth_required')
+                    return result(found(), False, 'VK authorization or challenge requires operator', 'auth_required')
                 if urlsplit(self.page.url).path.rstrip('/') != urlsplit(self.community_url).path.rstrip('/'):
-                    return ScanResult(found(), False, 'unexpected community redirect', 'access_restricted')
+                    return result(found(), False, 'unexpected community redirect', 'access_restricted')
                 if inventory.stop:
-                    return ScanResult(found(), False, 'VK wall request restricted', inventory.stop)
+                    return result(found(), False, 'VK wall request restricted', inventory.stop)
                 rows = self.page.evaluate(SCAN_JS, str(self.owner))
                 previous = len(visible)
                 if not isinstance(rows, list):
@@ -360,19 +366,17 @@ class VKAdapter:
                 for row in rows:
                     visible.add(normalize_post_url('https://vk.ru/wall' + row['id'], self.owner))
                 if inventory.complete(visible):
-                    return ScanResult(found(), False, 'VK wall inventory completeness is not verified')
+                    return result(found(), False, 'VK wall inventory completeness is not verified')
                 idle = idle + 1 if previous == len(visible) else 0
                 if idle >= 4 or step + 1 == self.max_steps:
                     break
                 self.page.mouse.wheel(0, 820)
                 self.page.wait_for_timeout(1400)
         except Exception:
-            return ScanResult(found(), False, 'VK scan failed or access restricted')
+            return result(found(), False, 'VK scan failed or access restricted')
         finally:
             self.page.remove_listener('response', inventory.observe)
-            self.cache = inventory.posts
-            self.photo_urls = inventory.photo_urls
-        return ScanResult(found(), False, 'VK feed completeness cannot be proven')
+        return result(found(), False, 'VK feed completeness cannot be proven')
 
     def extract(self, post: str) -> ExtractResult:
         if self.page is None or not isinstance(post, str) or not re.fullmatch(r'vk:-?\d+_\d+', post):

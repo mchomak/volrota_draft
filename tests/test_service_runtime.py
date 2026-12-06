@@ -212,3 +212,83 @@ class PhotoStore(Store):
         self.events.append(('download', key))
         self.photos.pop(key)
         return (1, 0)
+
+def test_reconciliation_stops_anchor_at_first_gap_but_keeps_later_matches():
+    from volrota_sync.runtime import reconcile_sequence
+    from volrota_sync.adapters.vk import ScanObservation
+    def obs(day, number):
+        return ScanObservation(f'vk:-1_{number}', f'https://vk.ru/wall-1_{number}', datetime.fromisoformat(day).replace(tzinfo=timezone.utc))
+    posts = [obs('2026-10-01', 1), obs('2026-11-28', 2), obs('2026-12-01', 3), obs('2026-12-02', 4)]
+    checks = {'vk:-1_1': 'match', 'vk:-1_2': 'match', 'vk:-1_3': 'absent', 'vk:-1_4': 'match'}
+    result = reconcile_sequence(posts, checks)
+    assert result.anchor.key == 'vk:-1_2'
+    assert [post.key for post in result.uncovered] == ['vk:-1_3']
+    assert [post.key for post in result.matches] == ['vk:-1_1', 'vk:-1_2', 'vk:-1_4']
+
+
+def test_reconciliation_unknown_breaks_contiguity_and_sorts_equal_dates():
+    from volrota_sync.runtime import reconcile_sequence
+    from volrota_sync.adapters.vk import ScanObservation
+    stamp = datetime(2026, 12, 1, tzinfo=timezone.utc)
+    posts = [ScanObservation(f'vk:-1_{i}', f'https://vk.ru/wall-1_{i}', stamp) for i in [3, 1, 2]]
+    result = reconcile_sequence(posts, {'vk:-1_1': 'match', 'vk:-1_2': 'uncertain', 'vk:-1_3': 'match'})
+    assert result.anchor.key == 'vk:-1_1'
+    assert [post.key for post in result.uncovered] == ['vk:-1_2']
+    assert [post.key for post in result.matches] == ['vk:-1_1', 'vk:-1_3']
+
+def test_anchor_requires_exact_identity_aware_date_and_local_calendar_day():
+    import pytest
+    from volrota_sync.runtime import validated_anchor
+    from volrota_sync.adapters.vk import ExtractResult
+    base = datetime.fromisoformat('2026-10-01T00:00:00+03:00')
+    key = 'vk:-158520732_7'
+    data = {'post_id': '-158520732_7', 'published_at': '2026-09-30T22:00:00+00:00', 'date_source': 'vk_wall_timestamp'}
+    observation = validated_anchor(key, base, 'Europe/Moscow', ExtractResult('ready', data, '', True))
+    assert observation.published_at == datetime.fromisoformat('2026-09-30T22:00:00+00:00')
+    for changed in ({**data, 'post_id': '-158520732_8'}, {**data, 'published_at': '2026-09-29T22:00:00+00:00'}, {**data, 'published_at': '2026-10-01T00:00:00'}):
+        with pytest.raises(ValueError):
+            validated_anchor(key, base, 'Europe/Moscow', ExtractResult('ready', changed, '', True))
+    with pytest.raises(ValueError):
+        validated_anchor(key, base, 'Europe/Moscow', ExtractResult('review', {**data, 'date_source': 'vk_tooltip'}, '', False))
+
+def test_first_run_initializes_anchor_after_feed_without_advancing_or_processing():
+    from volrota_sync.adapters.vk import ExtractResult
+    class AnchorStore(Store):
+        def anchor(self): return None
+        def initialize_anchor(self, observation): self.events.append(('anchor', observation))
+    class Scanner(VK):
+        def scan(self, start, end): self.order = ['scan']; return ScanResult(('vk:-1_1',), False, 'unproven')
+        def extract(self, key):
+            self.order.append('extract')
+            return ExtractResult('ready', {'post_id': '-1_1', 'date_source': 'vk_wall_timestamp', 'published_at': '2026-01-01T10:00:00+00:00'}, '', True)
+    store, vk = AnchorStore(), Scanner(None)
+    cfg = settings()
+    cfg.initial_scan_anchor_url = 'https://vk.ru/wall-1_1'
+    cfg.vk_owner_id, cfg.sync_timezone = -1, 'UTC'
+    result = run_once(cfg, DB(), vk, store=store, now=NOW)
+    assert result.status == 'incomplete'
+    assert vk.order == ['scan', 'extract']
+    assert any(event[0] == 'anchor' for event in store.events)
+    assert not any(event[0] in ('post', 'checkpoint') for event in store.events)
+
+def test_proven_anchor_scan_checks_posts_oldest_first_and_commits_once():
+    from volrota_sync.adapters.vk import ScanObservation
+    from volrota_sync.adapters.wordpress import DuplicateResult
+    class AnchorStore(Store):
+        def __init__(self): super().__init__(); self.saved = None
+        def anchor(self): return ScanObservation('vk:-1_1', 'https://vk.ru/wall-1_1', datetime(2026, 1, 1, tzinfo=timezone.utc))
+        def record_observations(self, observations): pass
+        def verified_mapping_ids(self, keys): return {'vk:-1_1': 42}
+        def commit_reconciliation(self, run_id, end, scan, checks): self.saved = checks
+    class WP:
+        def __init__(self): self.calls = []
+        def find_exact(self, key): self.calls.append(key); return DuplicateResult('uncertain')
+    class Scanner(VK):
+        def scan(self, start, end):
+            posts = [ScanObservation(f'vk:-1_{i}', f'https://vk.ru/wall-1_{i}', datetime(2026, 1, i, tzinfo=timezone.utc)) for i in [3, 1, 2]]
+            return ScanResult(tuple(p.key for p in posts), True, 'anchor reached', observations=tuple(posts), reached_anchor='vk:-1_1')
+    cfg = settings(); cfg.initial_scan_anchor_url = 'https://vk.ru/wall-1_1'; cfg.vk_owner_id = -1; cfg.sync_timezone = 'UTC'
+    store, wp = AnchorStore(), WP()
+    run_once(cfg, DB(), Scanner(None), store=store, wp=wp, now=NOW)
+    assert wp.calls == ['vk:-1_2', 'vk:-1_3']
+    assert store.saved == {'vk:-1_1': ('match', 42), 'vk:-1_2': ('uncertain', None, 'WordPress match is unresolved'), 'vk:-1_3': ('uncertain', None, 'WordPress match is unresolved')}

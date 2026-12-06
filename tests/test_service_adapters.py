@@ -72,11 +72,8 @@ class BrowserDiscoveryTests(unittest.TestCase):
         result = adapter.scan(datetime(2024, 1, 1, tzinfo=timezone.utc), datetime(2024, 1, 2, tzinfo=timezone.utc))
         self.assertFalse(result.complete)
         self.assertEqual(result.posts, ('vk:-158520732_3',))
-        extraction = adapter.extract(result.posts[0])
-        self.assertEqual(extraction.status, 'ready')
-        self.assertEqual(extraction.data['text'], 'Body')
-        self.assertEqual(extraction.data['published_at'], '2024-01-01T00:06:40+00:00')
-        self.assertEqual(extraction.data['hashtags'], ['#ВолонтерскаяРота', '#Topic'])
+        self.assertEqual(result.observations[0].published_at, datetime(2024, 1, 1, 0, 6, 40, tzinfo=timezone.utc))
+        self.assertFalse(adapter.cache)
         payload['response']['count'] = 5
         self.assertFalse(adapter.scan(datetime(2024, 1, 1, tzinfo=timezone.utc), datetime(2024, 1, 2, tzinfo=timezone.utc)).complete)
 
@@ -124,3 +121,26 @@ class BrowserDiscoveryTests(unittest.TestCase):
         result = VKAdapter(page=page).scan(datetime(2024, 1, 1, tzinfo=timezone.utc), datetime(2024, 1, 2, tzinfo=timezone.utc))
         self.assertFalse(result.complete)
         page.evaluate.assert_not_called()
+
+def test_feed_observations_do_not_extract_media_or_cache_content():
+    from unittest.mock import Mock, patch
+    from volrota_sync.adapters.vk import VKAdapter
+    page = Mock()
+    page.url = 'https://vk.ru/volrota'
+    page.locator.return_value.first.is_visible.return_value = False
+    page.evaluate.return_value = []
+    api = Mock(url='https://api.vk.com/method/wall.get?owner_id=-158520732&offset=0', status=200)
+    api.request.method = 'GET'
+    api.request.frame = page.main_frame
+    api.json.return_value = {'response': {'count': 1, 'items': [{'owner_id': -158520732, 'id': 7, 'date': 1704067200, 'attachments': [{'type': 'video'}]}]}}
+    callbacks = {}
+    page.on.side_effect = lambda event, handler: callbacks.update({event: handler})
+    page.goto.side_effect = lambda *a, **k: callbacks['response'](api)
+    adapter = VKAdapter(page=page, max_steps=1)
+    with patch('volrota_sync.adapters.vk._api_extraction', side_effect=AssertionError('feed extraction')):
+        result = adapter.scan(datetime(2024, 1, 1, tzinfo=timezone.utc), datetime(2024, 1, 2, tzinfo=timezone.utc))
+    assert result.posts == ('vk:-158520732_7',)
+    assert not result.complete
+    assert result.observations[0].published_at == datetime(2024, 1, 1, tzinfo=timezone.utc)
+    assert not adapter.cache
+    assert not adapter.photo_urls

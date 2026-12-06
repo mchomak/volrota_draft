@@ -13,9 +13,9 @@ import unicodedata
 from sqlalchemy import delete, func, or_, select
 from sqlalchemy.dialects.postgresql import insert
 
-from .adapters.vk import ExtractResult, VKAdapter
+from .adapters.vk import ExtractResult, ScanObservation, VKAdapter
 from .browser import browser_page
-from .models import PostMedia, SourcePost, SyncCheckpoint, SyncRun
+from .models import PostMedia, ScanReconciliation, SourcePost, SyncAnchor, SyncCheckpoint, SyncRun, WpMapping
 
 RETRY_EXHAUSTED = datetime.max.replace(tzinfo=timezone.utc)
 PHOTOS_PENDING = 'photos pending verification'
@@ -31,6 +31,58 @@ class RunResult:
     ready: int = 0
     review: int = 0
     skipped: int = 0
+
+
+def validated_anchor(key, initial_from, timezone_name, extraction):
+    """Establish an initial anchor only from a matching VK timestamp."""
+    from zoneinfo import ZoneInfo
+    if not re.fullmatch(r'vk:-[1-9]\d*_[1-9]\d*', key):
+        raise ValueError('invalid anchor identity')
+    data = extraction.data or {}
+    if data.get('post_id') != key[3:] or data.get('date_source') != 'vk_wall_timestamp':
+        raise ValueError('anchor identity or exact date unverified')
+    try:
+        stamp = datetime.fromisoformat(data['published_at'])
+        zone = ZoneInfo(timezone_name)
+        if stamp.utcoffset() is None or initial_from.utcoffset() is None:
+            raise ValueError()
+        if stamp.astimezone(zone).date() != initial_from.astimezone(zone).date():
+            raise ValueError()
+    except (KeyError, TypeError, ValueError):
+        raise ValueError('anchor date does not match configured calendar boundary') from None
+    return ScanObservation(key, 'https://vk.ru/wall' + key[3:], stamp.astimezone(timezone.utc))
+
+
+@dataclass(frozen=True)
+class Reconciliation:
+    anchor: object
+    uncovered: tuple
+    matches: tuple
+
+
+def reconcile_sequence(observations, checks):
+    """Compute the contiguous confirmed prefix; later matches never close a gap."""
+    def order(post):
+        match = re.fullmatch(r'vk:-[1-9]\d*_([1-9]\d*)', post.key)
+        if not match or post.published_at.utcoffset() is None:
+            raise ValueError('invalid observed identity or date')
+        return post.published_at.astimezone(timezone.utc), int(match.group(1))
+    ordered = sorted(observations, key=order)
+    if not ordered or len({post.key for post in ordered}) != len(ordered):
+        raise ValueError('missing or duplicate observations')
+    anchor = ordered[0]
+    uncovered, matches = [], []
+    contiguous = True
+    for post in ordered:
+        status = checks.get(post.key, 'uncertain')
+        if status == 'match':
+            matches.append(post)
+            if contiguous:
+                anchor = post
+        else:
+            contiguous = False
+            uncovered.append(post)
+    return Reconciliation(anchor, tuple(uncovered), tuple(matches))
 
 
 def _normalized(value):
@@ -74,6 +126,171 @@ class RuntimeStore:
             run.finished_at = datetime.now(timezone.utc)
             run.duration_seconds = max(0, int((run.finished_at - run.started_at).total_seconds()))
             run.errors = int(status in ('error', 'incomplete', 'auth_required', 'access_restricted'))
+
+    @staticmethod
+    def _validate_anchor_mappings(session, anchor):
+        for mapping_id in (anchor.wp_mapping_id, anchor.latest_published_mapping_id):
+            mapping = session.get(WpMapping, mapping_id) if mapping_id else None
+            if mapping and mapping.status == 'matched' and (mapping.verification or {}).get('identity_method') != 'source_marker':
+                raise ValueError('stored anchor or published match requires operator review')
+
+    def anchor(self):
+        with self.db.session() as s:
+            row = s.execute(select(SyncAnchor, SourcePost).join(SourcePost, SyncAnchor.source_post_id == SourcePost.id).where(
+                SyncAnchor.source == 'vk', SyncAnchor.owner_id == self.settings.vk_owner_id)).first()
+            if row is None:
+                return None
+            anchor, post = row
+            self._validate_anchor_mappings(s, anchor)
+            if post.owner_id != self.settings.vk_owner_id or post.source_published_at is None:
+                raise ValueError('stored anchor is inconsistent')
+            return ScanObservation(f'vk:{post.owner_id}_{post.post_id}', post.source_url, post.source_published_at)
+
+    def initialize_anchor(self, observation):
+        post_id, = self._ids((observation.key,))
+        if observation.url != 'https://vk.ru/wall' + observation.key[3:] or observation.published_at.utcoffset() is None:
+            raise ValueError('invalid anchor observation')
+        with self.db.session() as s:
+            existing = s.scalar(select(SyncAnchor).where(SyncAnchor.source == 'vk',
+                SyncAnchor.owner_id == self.settings.vk_owner_id).with_for_update())
+            post = s.scalar(select(SourcePost).where(SourcePost.source == 'vk',
+                SourcePost.owner_id == self.settings.vk_owner_id, SourcePost.post_id == post_id).with_for_update())
+            if existing is not None:
+                if post is None or existing.source_post_id != post.id or post.source_published_at != observation.published_at:
+                    raise ValueError('anchor replacement requires an explicit operator action')
+                return
+            if post is None:
+                post = SourcePost(source='vk', owner_id=self.settings.vk_owner_id, post_id=post_id,
+                                  source_url=observation.url, status='discovered')
+                s.add(post)
+                s.flush()
+            if post.source_published_at is not None and post.source_published_at != observation.published_at:
+                raise ValueError('anchor date conflicts with stored observation')
+            post.source_published_at = observation.published_at
+            post.date_source = 'vk_wall_timestamp'
+            s.add(SyncAnchor(source='vk', owner_id=self.settings.vk_owner_id, source_post_id=post.id))
+
+    def verified_mapping_ids(self, keys):
+        ids = self._ids(keys)
+        with self.db.session() as s:
+            rows = s.execute(select(SourcePost.post_id, WpMapping.id, WpMapping.status, WpMapping.verification).join(WpMapping, WpMapping.source_post_id == SourcePost.id).where(
+                SourcePost.source == 'vk', SourcePost.owner_id == self.settings.vk_owner_id,
+                SourcePost.post_id.in_(ids), WpMapping.target_site == self.settings.wp_base_url.rstrip('/'),
+                WpMapping.status.in_(('done', 'matched')), WpMapping.verified_at.is_not(None), WpMapping.wp_post_id.is_not(None))).all()
+            return {f'vk:{self.settings.vk_owner_id}_{post_id}': mapping_id
+                    for post_id, mapping_id, status, verification in rows
+                    if status == 'done' or (verification or {}).get('identity_method') == 'source_marker'}
+
+    def record_observations(self, observations):
+        """Keep exact feed timestamps even when the overall traversal is incomplete."""
+        with self.db.session() as s:
+            for observation in observations:
+                post_id, = self._ids((observation.key,))
+                if observation.url != 'https://vk.ru/wall' + observation.key[3:] or observation.published_at.utcoffset() is None:
+                    raise ValueError('invalid scan observation')
+                post = s.scalar(select(SourcePost).where(SourcePost.source == 'vk',
+                    SourcePost.owner_id == self.settings.vk_owner_id, SourcePost.post_id == post_id).with_for_update())
+                if post is None or (post.source_published_at is not None and post.source_published_at != observation.published_at):
+                    raise ValueError('missing post or conflicting date')
+                post.source_published_at = observation.published_at
+                post.date_source = 'vk_wall_timestamp'
+
+    def commit_reconciliation(self, run_id, end, scan, checks):
+        """Commit a proven scan and its complete reconciliation in one transaction."""
+        if not scan.complete or not scan.reached_anchor or end.utcoffset() is None:
+            raise ValueError('scan completeness not proven')
+        observations = scan.observations
+        if set(checks) != {o.key for o in observations} or set(scan.posts) != set(checks):
+            raise ValueError('incomplete reconciliation')
+        with self.db.session() as s:
+            anchor = s.scalar(select(SyncAnchor).where(SyncAnchor.source == 'vk',
+                SyncAnchor.owner_id == self.settings.vk_owner_id).with_for_update())
+            if anchor is None:
+                raise ValueError('explicit anchor required')
+            self._validate_anchor_mappings(s, anchor)
+            old = s.get(SourcePost, anchor.source_post_id)
+            if old is None or scan.reached_anchor != f'vk:{old.owner_id}_{old.post_id}':
+                raise ValueError('scan did not reach current anchor')
+            ordered = sorted(observations, key=lambda item: (item.published_at, int(item.key.split('_')[1])))
+            if (not ordered or ordered[0].key != scan.reached_anchor
+                    or ordered[0].published_at != old.source_published_at):
+                raise ValueError('scan boundary is inconsistent')
+            resolved, selected = {}, {}
+            for observation in ordered:
+                post_id, = self._ids((observation.key,))
+                if observation.url != 'https://vk.ru/wall' + observation.key[3:] or observation.published_at.utcoffset() is None or observation.published_at >= end:
+                    raise ValueError('invalid scan observation')
+                post = s.scalar(select(SourcePost).where(SourcePost.source == 'vk',
+                    SourcePost.owner_id == self.settings.vk_owner_id, SourcePost.post_id == post_id).with_for_update())
+                if post is None or (post.source_published_at is not None and post.source_published_at != observation.published_at):
+                    raise ValueError('missing post or conflicting date')
+                post.source_published_at = observation.published_at
+                post.date_source = 'vk_wall_timestamp'
+                check = checks[observation.key]
+                status, evidence = check[:2]
+                reason = check[2] if len(check) > 2 else None
+                if status not in ('match', 'absent', 'uncertain', 'candidate'):
+                    raise ValueError('invalid reconciliation result')
+                from .adapters.wordpress import ExactResult
+                mapping = s.get(WpMapping, evidence) if type(evidence) is int else None
+                if status == 'match' and isinstance(evidence, ExactResult):
+                    from urllib.parse import urlsplit
+                    from uuid import uuid4
+                    site, link = urlsplit(self.settings.wp_base_url), urlsplit(evidence.wp_url or '')
+                    if (evidence.status != 'match' or evidence.source_key != observation.key
+                            or type(evidence.wp_id) is not int or evidence.wp_id <= 0
+                            or evidence.wp_status not in ('publish', 'draft', 'pending', 'future', 'private', 'trash')
+                            or evidence.identity_method != 'source_marker'
+                            or site.scheme != link.scheme or site.netloc != link.netloc or link.fragment
+                            or (evidence.wp_status == 'publish' and (evidence.published_at is None or evidence.published_at.utcoffset() is None))):
+                        raise ValueError('invalid exact marker evidence')
+                    site_name = self.settings.wp_base_url.rstrip('/')
+                    existing = s.scalar(select(WpMapping).where(WpMapping.source_post_id == post.id,
+                        WpMapping.target_site == site_name).with_for_update())
+                    remote = s.scalar(select(WpMapping).where(WpMapping.target_site == site_name,
+                        WpMapping.wp_post_id == evidence.wp_id).with_for_update())
+                    if post.status in ('writing', 'wp_uncertain') or existing is not None or remote is not None:
+                        status, evidence = 'uncertain', None
+                        reason = ('existing WordPress write or identity conflict requires operator review')
+                    else:
+                        mapping = WpMapping(source_post_id=post.id, target_site=site_name,
+                            wp_post_id=evidence.wp_id, wp_url=evidence.wp_url, status='matched', intent_id=uuid4(),
+                            remote_marker=observation.key, verified_at=datetime.now(timezone.utc),
+                            verification={'identity_method': evidence.identity_method, 'status': evidence.wp_status,
+                                          'wp_published_at': evidence.published_at.isoformat() if evidence.published_at else None})
+                        s.add(mapping)
+                        s.flush()
+                if (status == 'match' and mapping is not None and mapping.status == 'matched'
+                        and (mapping.verification or {}).get('identity_method') != 'source_marker'):
+                    status, evidence, mapping = 'uncertain', None, None
+                    reason = 'previous WordPress link evidence requires operator review'
+                if post.status in ('writing', 'wp_uncertain'):
+                    status, evidence, mapping = 'uncertain', None, None
+                    reason = 'unfinished WordPress write requires operator review'
+                if status == 'match':
+                    if (mapping is None or mapping.source_post_id != post.id or mapping.verified_at is None
+                            or mapping.wp_post_id is None or mapping.status not in ('done', 'matched')
+                            or mapping.target_site != self.settings.wp_base_url.rstrip('/')):
+                        raise ValueError('match is not a verified mapping')
+                    details = mapping.verification or {}
+                    if details.get('status') == 'publish' and details.get('wp_published_at'):
+                        published = datetime.fromisoformat(details['wp_published_at'])
+                        if published.utcoffset() is None:
+                            raise ValueError('published WordPress date lacks timezone')
+                        if anchor.latest_published_at is None or published > anchor.latest_published_at:
+                            anchor.latest_published_mapping_id, anchor.latest_published_at = mapping.id, published
+                elif evidence is not None:
+                    raise ValueError('unconfirmed result has a mapping')
+                s.add(ScanReconciliation(run_id=run_id, source_post_id=post.id, result=status,
+                                         wp_mapping_id=mapping.id if mapping else None, reason=reason))
+                resolved[observation.key] = status
+                selected[observation.key] = (post, mapping)
+            decision = reconcile_sequence(observations, resolved)
+            selected_post, selected_mapping = selected[decision.anchor.key]
+            anchor.source_post_id = selected_post.id
+            anchor.wp_mapping_id = selected_mapping.id if selected_mapping else None
+            anchor.last_complete_scan_at = end
+        return resolved
 
     def checkpoint(self):
         with self.db.session() as s:
@@ -549,6 +766,74 @@ def _scan(store, vk, start, end, limit, dry_run, lock, wp_session=None):
     return RunResult(status, len(keys), '', new, **counters)
 
 
+def _scan_anchored(store, vk, settings, end, dry_run, trigger, lock, run_id, wp_session):
+    """Keep observations while anchor traversal and reconciliation are unproven."""
+    from zoneinfo import ZoneInfo
+    from .adapters.vk import normalize_post_url
+    anchor = store.anchor()
+    if anchor is None:
+        initial = settings.initial_scan_from.astimezone(ZoneInfo(settings.sync_timezone))
+        start = initial.replace(hour=0, minute=0, second=0, microsecond=0)
+    else:
+        start = anchor.published_at
+    if start >= end:
+        return RunResult('incomplete', reason='anchor is not before scan end')
+    lock.assert_held()
+    scanned = vk.scan(start, end)
+    keys = tuple(dict.fromkeys(scanned.posts))
+    lock.assert_held()
+    new = 0 if dry_run else store.discover(keys, start, end)
+    if not dry_run and scanned.observations:
+        lock.assert_held()
+        store.record_observations(scanned.observations)
+    if scanned.stop_status:
+        return RunResult(scanned.stop_status, len(keys), scanned.reason, new)
+    if anchor is None:
+        key = normalize_post_url(settings.initial_scan_anchor_url, settings.vk_owner_id)
+        lock.assert_held()
+        extraction = vk.extract(key)
+        if extraction.status in ('auth_required', 'access_restricted'):
+            return RunResult(extraction.status, len(keys), extraction.reason, new)
+        try:
+            anchor = validated_anchor(key, settings.initial_scan_from, settings.sync_timezone, extraction)
+        except ValueError:
+            return RunResult('incomplete', len(keys), 'initial anchor identity or date unverified', new)
+        if not dry_run and trigger != 'backfill':
+            lock.assert_held()
+            store.initialize_anchor(anchor)
+        return RunResult('incomplete', len(keys), 'initial anchor established; a new anchored traversal is required', new)
+    if not scanned.complete or scanned.reached_anchor != anchor.key:
+        return RunResult('incomplete', len(keys), scanned.reason or 'anchor traversal unverified', new)
+    if dry_run or trigger == 'backfill':
+        return RunResult('incomplete', len(keys), 'anchor reconciliation is read-only for this run', new)
+    try:
+        ordered = sorted(scanned.observations, key=lambda o: (o.published_at, int(o.key.split('_')[1])))
+        if (not ordered or ordered[0] != anchor or len(keys) != len(ordered)
+                or set(keys) != {observation.key for observation in ordered}):
+            raise ValueError()
+    except (ValueError, TypeError, IndexError):
+        return RunResult('incomplete', len(keys), 'scan observations are inconsistent', new)
+    lock.assert_held()
+    mappings = store.verified_mapping_ids(keys)
+    checks = {}
+    with wp_session() as wp:
+        for observation in ordered:
+            lock.assert_held()
+            if observation.key in mappings:
+                checks[observation.key] = ('match', mappings[observation.key])
+                continue
+            result = wp.find_exact(observation.key)
+            if result.status == 'auth_required':
+                return RunResult('auth_required', len(keys), result.reason, new)
+            checks[observation.key] = (('match', result) if result.status == 'match' else
+                                       (result.status if result.status in ('absent', 'candidate') else 'uncertain', None,
+                                        result.reason or 'WordPress match is unresolved'))
+    lock.assert_held()
+    resolved = store.commit_reconciliation(run_id, end, scanned, checks)
+    statuses = resolved.values() if resolved is not None else (value[0] for value in checks.values())
+    return RunResult('review' if any(status != 'match' for status in statuses) else 'processed', len(keys), '', new)
+
+
 def run_once(settings, db, vk=None, *, store=None, wp=None, trigger='manual', dry_run=False, limit=None, now=None, start=None, end=None):
     store = store or RuntimeStore(db, settings)
     now = now or datetime.now(timezone.utc)
@@ -560,14 +845,20 @@ def run_once(settings, db, vk=None, *, store=None, wp=None, trigger='manual', dr
                 result = RunResult('skipped_locked', reason='another run holds the lock')
             else:
                 lock.assert_held()
-                checkpoint = store.checkpoint()
-                start = start or (max(settings.initial_scan_from, checkpoint - timedelta(hours=settings.lookback_hours)) if checkpoint else settings.initial_scan_from)
                 end = end or now
+                anchored = bool(getattr(settings, 'initial_scan_anchor_url', None)) and start is None
+                if not anchored:
+                    checkpoint = store.checkpoint()
+                    start = start or (max(settings.initial_scan_from, checkpoint - timedelta(hours=settings.lookback_hours)) if checkpoint else settings.initial_scan_from)
                 lock.assert_held()
                 with (nullcontext(vk) if vk is not None else _vk_session(settings)) as scanner:
-                    scanned = _scan(store, scanner, start, end, min(limit or settings.max_posts_per_run, settings.max_posts_per_run), dry_run, lock,
-                                    (lambda: nullcontext(wp)) if wp is not None else (lambda: _wp_session(settings)))
-                if scanned.status in ('review', 'processed', 'no_new_posts') and not dry_run and trigger != 'backfill':
+                    if anchored:
+                        scanned = _scan_anchored(store, scanner, settings, end, dry_run, trigger, lock, run_id,
+                                                 (lambda: nullcontext(wp)) if wp is not None else (lambda: _wp_session(settings)))
+                    else:
+                        scanned = _scan(store, scanner, start, end, min(limit or settings.max_posts_per_run, settings.max_posts_per_run), dry_run, lock,
+                                        (lambda: nullcontext(wp)) if wp is not None else (lambda: _wp_session(settings)))
+                if scanned.status in ('review', 'processed', 'no_new_posts') and not anchored and not dry_run and trigger != 'backfill':
                     lock.assert_held()
                     store.complete_scan(run_id, end)
                 result = scanned

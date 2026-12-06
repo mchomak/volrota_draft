@@ -119,3 +119,28 @@ class SyncCheckpoint(Base):
     run_id: Mapped[int] = fk('sync_runs.id')
     updated_at: Mapped[datetime] = timestamp()
     __table_args__ = (UniqueConstraint('source', 'owner_id'),)
+
+class SyncAnchor(Base):
+    """Explicit source identity; legacy timestamp checkpoints are never anchors."""
+    __tablename__ = 'sync_anchors'
+    __table_args__ = (UniqueConstraint('source', 'owner_id'),)
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    source: Mapped[str] = mapped_column(String(32), nullable=False)
+    owner_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    source_post_id: Mapped[int] = fk('source_posts.id')
+    wp_mapping_id: Mapped[int | None] = mapped_column(ForeignKey('wp_mappings.id', ondelete='RESTRICT'))
+    last_complete_scan_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    latest_published_mapping_id: Mapped[int | None] = mapped_column(ForeignKey('wp_mappings.id', ondelete='RESTRICT'))
+    latest_published_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    updated_at: Mapped[datetime] = timestamp()
+
+
+class ScanReconciliation(Base):
+    __tablename__ = 'scan_reconciliations'
+    __table_args__ = (UniqueConstraint('run_id', 'source_post_id'),)
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    run_id: Mapped[int] = fk('sync_runs.id')
+    source_post_id: Mapped[int] = fk('source_posts.id')
+    result: Mapped[str] = mapped_column(String(40), nullable=False)
+    wp_mapping_id: Mapped[int | None] = mapped_column(ForeignKey('wp_mappings.id', ondelete='RESTRICT'))
+    reason: Mapped[str | None] = mapped_column(Text)

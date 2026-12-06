@@ -15,6 +15,7 @@ class ConfigError(ValueError):
 class Settings:
     database_url: str = field(repr=False)
     initial_scan_from: datetime
+    initial_scan_anchor_url: str | None = None
     vk_community_url: str = "https://vk.ru/volrota"
     vk_owner_id: int = -158520732
     wp_base_url: str = "https://volrota.ru"
@@ -79,7 +80,15 @@ class Settings:
             owner = int(e.get('VK_OWNER_ID', '-158520732'))
             if owner >= 0: raise ValueError()
         except ValueError: raise ConfigError('VK_OWNER_ID must be a negative integer') from None
-        return cls(database_url, start, vk_community_url=e.get('VK_COMMUNITY_URL', 'https://vk.ru/volrota'), vk_owner_id=owner,
+        from .adapters.vk import normalize_post_url
+        anchor = required('INITIAL_SCAN_ANCHOR_URL')
+        try:
+            key = normalize_post_url(anchor, owner)
+            if anchor != 'https://vk.ru/wall' + key[3:]:
+                raise ValueError()
+        except (ValueError, TypeError):
+            raise ConfigError('INITIAL_SCAN_ANCHOR_URL must be a canonical post URL for VK_OWNER_ID') from None
+        return cls(database_url, start, initial_scan_anchor_url=anchor, vk_community_url=e.get('VK_COMMUNITY_URL', 'https://vk.ru/volrota'), vk_owner_id=owner,
                    wp_base_url=e.get('WP_BASE_URL', 'https://volrota.ru'), wp_category=e.get('WP_CATEGORY', 'Новости Движения'),
                    wp_write_enabled=boolean('WP_WRITE_ENABLED', False), wp_backend=backend, browser_mode=mode,
                    browser_profile_dir=Path(e.get('BROWSER_PROFILE_DIR', '/data/browser-state')),

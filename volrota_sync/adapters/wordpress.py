@@ -31,6 +31,27 @@ class DuplicateResult:
     reason: str = ''
 
 
+@dataclass(frozen=True)
+class ExactResult:
+    status: str
+    wp_id: int | None = None
+    wp_status: str | None = None
+    wp_url: str | None = None
+    published_at: datetime | None = None
+    reason: str = ''
+    source_key: str | None = None
+    identity_method: str = 'source_marker'
+
+
+def _source_identity(content):
+    # Only the established explicit marker proves that a VK link is the
+    # source. A normal hyperlink, even if labelled "source", may be quoted.
+    markers = _MARKER.findall(content)
+    if len(markers) > 1:
+        raise ValueError('multiple source markers')
+    return (markers[0], 'source_marker') if markers else (None, None)
+
+
 def _post_id(source_key):
     if not isinstance(source_key, str) or not re.fullmatch(r'vk:-[1-9][0-9]*_[1-9][0-9]*', source_key):
         raise ValueError('invalid VK identity')
@@ -126,10 +147,8 @@ class WordPressAdapter:
                 content, remote_title = row['content']['raw'], row['title']['raw']
                 if not isinstance(content, str) or not isinstance(remote_title, str):
                     raise WordPressUnavailable('WordPress content unavailable')
-                markers = _MARKER.findall(content)
-                if post_id in markers:
-                    if markers != [post_id]:
-                        raise WordPressUnavailable('multiple source markers on one post')
+                identity, _ = _source_identity(content)
+                if identity == post_id:
                     matches.append(wp_id)
                 elif (_normalized(remote_title) == _normalized(title) or
                       (body_text and _normalized(normalized_body(content)) == _normalized(body_text))):
@@ -152,6 +171,35 @@ class WordPressAdapter:
             return DuplicateResult('auth_required', reason='WordPress authorization required')
         except Exception:
             return DuplicateResult('uncertain', reason='WordPress inventory is incomplete or ambiguous')
+
+    def find_exact(self, source_key):
+        """Re-read a unique marker match by ID before treating it as a link."""
+        result = self.find(source_key, '', '')
+        if result.status != 'match':
+            return ExactResult(result.status, reason=result.reason)
+        try:
+            nonce = self._session()
+            row, _ = self._get(f'posts/{result.wp_id}', nonce, context='edit',
+                               _fields='id,status,content.raw,link,date_gmt')
+            content = row['content']['raw']
+            link = urlsplit(row['link'])
+            site = urlsplit(self.site)
+            if (row['id'] != result.wp_id or row['status'] not in _STATUSES
+                    or not isinstance(content, str) or _source_identity(content)[0] != _post_id(source_key)
+                    or link.scheme != site.scheme or link.netloc != site.netloc or link.fragment):
+                raise ValueError('exact match changed')
+            published_at = None
+            if row['status'] == 'publish':
+                published_at = datetime.fromisoformat(row['date_gmt'])
+                if published_at.utcoffset() is None:
+                    published_at = published_at.replace(tzinfo=timezone.utc)
+                published_at = published_at.astimezone(timezone.utc)
+            return ExactResult('match', result.wp_id, row['status'], row['link'], published_at,
+                               source_key=source_key, identity_method=_source_identity(content)[1])
+        except AuthorizationRequired:
+            return ExactResult('auth_required', reason='WordPress authorization required')
+        except Exception:
+            return ExactResult('uncertain', reason='exact WordPress match could not be rechecked')
 
     def read(self, wp_id: int):
         if not isinstance(wp_id, int) or isinstance(wp_id, bool) or wp_id <= 0 or self.page is None:
