@@ -81,3 +81,17 @@ def test_status_lists_exhausted_source_ids_without_snapshot(monkeypatch, capsys)
     finally:
         Base.metadata.drop_all(database.engine)
         database.engine.dispose()
+
+
+def test_extract_one_cli_uses_locked_runtime(monkeypatch, capsys):
+    from types import SimpleNamespace
+    from volrota_sync import config, db, runtime
+    seen = []
+    monkeypatch.setattr(config.Settings, 'from_env', lambda: SimpleNamespace(database_url='unused'))
+    class Database:
+        def __init__(self, url): self.engine = SimpleNamespace(dispose=lambda: None)
+    monkeypatch.setattr(db, 'Database', Database)
+    monkeypatch.setattr(runtime, 'extract_one', lambda settings, database, url: seen.append(url) or {'source_key': 'vk:-1_1', 'status': 'review', 'photos': 1, 'videos': 0})
+    assert main(['extract-one', '--post-url', 'https://vk.ru/wall-1_1']) == 0
+    assert seen == ['https://vk.ru/wall-1_1']
+    assert 'vk:-1_1' in capsys.readouterr().out

@@ -1,4 +1,4 @@
-﻿"""Read-only VK discovery and extraction. A scroll limit never proves coverage."""
+"""Read-only VK discovery and extraction. A scroll limit never proves coverage."""
 from collections import defaultdict
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -8,6 +8,7 @@ from urllib.parse import parse_qs, urlsplit
 from ..browser import trusted_vk_url, vk_access
 
 _ID = re.compile(r'wall(-?\d+)_(\d+)/?\Z')
+_VIDEO_EMBED_HOSTS = {'vk.com', 'vk.ru', 'www.vk.com', 'www.vk.ru', 'vkvideo.ru'}
 
 
 def normalize_post_url(url: str, owner: int) -> str:
@@ -40,6 +41,8 @@ class ExtractResult:
     status: str
     data: dict | None
     reason: str
+    # Text, date and attachments are established independently of transfer readiness.
+    observation_complete: bool = False
 
 
 def _content(raw):
@@ -60,21 +63,52 @@ def _editorial(data):
     reasons = should_skip_post(data)
     if not reasons and GREETING_RE.search(re.sub(r'^\W+', '', data.get('title') or '')):
         reasons.append('editorial greeting')
-    return ExtractResult('skipped_editorial', data, ', '.join(reasons)) if reasons else None
+    return ExtractResult('skipped_editorial', data, ', '.join(reasons), observation_complete=True) if reasons else None
+
+
+def _video_candidate(video):
+    from legacy.volrota_vk_to_wp_v6_4 import build_video_embed
+
+    return {
+        **video,
+        'embed_url_candidate': build_video_embed(video)['embed_url_candidate'],
+        'embed_verified': False,
+    }
+
+
+def _verified_api_embed(medium):
+    """Validate VK's own player URL for this attachment without opening the player."""
+    player = medium.get('player')
+    if (not isinstance(player, str) or medium['id'] <= 0 or not medium['owner_id']
+            or medium.get('type') not in (None, 'video')
+            or any(medium.get(flag) for flag in (
+                'access_key', 'is_private', 'content_restricted', 'processing', 'converting', 'platform', 'live', 'upcoming'
+            ))):
+        return None
+    try:
+        parsed = urlsplit(player)
+        params = parse_qs(parsed.query, keep_blank_values=True, strict_parsing=True)
+    except ValueError:
+        return None
+    if (parsed.scheme != 'https' or parsed.netloc not in _VIDEO_EMBED_HOSTS or parsed.path != '/video_ext.php'
+            or parsed.fragment or set(params) - {'oid', 'id', 'autoplay'}
+            or params.get('oid') != [str(medium['owner_id'])] or params.get('id') != [str(medium['id'])]
+            or params.get('autoplay', ['0']) not in (['0'], ['1'])):
+        return None
+    return f"https://{parsed.netloc}/video_ext.php?oid={medium['owner_id']}&id={medium['id']}&autoplay=0"
 
 
 def _api_extraction(item, stamp):
-    from legacy.volrota_vk_to_wp_v6_4 import build_video_embed
     raw = item.get('text')
     data = dict(post_id=f"{item['owner_id']}_{item['id']}", published_at=stamp.isoformat(),
                 date_source='vk_wall_timestamp', timezone='UTC', photos=[], videos=[],
                 is_repost=bool(item.get('copy_history')))
     data.update(_content(raw if isinstance(raw, str) else ''))
     attachments = item.get('attachments', [])
-    ambiguous = (not data['title'] or item.get('post_type') != 'post' or item.get('is_deleted')
+    ambiguous = (not isinstance(raw, str) or not data['title'] or item.get('post_type') != 'post' or item.get('is_deleted')
                  or item.get('copyright') or item.get('signer_id') or item.get('donut', {}).get('is_donut')
                  or item.get('geo') or item.get('text_more') or not isinstance(attachments, list))
-    for value in attachments if isinstance(attachments, list) else ():
+    for position, value in enumerate(attachments if isinstance(attachments, list) else (), 1):
         kind = value.get('type') if isinstance(value, dict) else None
         medium = value.get(kind) if kind in ('video', 'photo') else None
         if not isinstance(medium, dict) or type(medium.get('id')) is not int or type(medium.get('owner_id')) is not int:
@@ -84,13 +118,46 @@ def _api_extraction(item, stamp):
                 or medium.get('content_restricted') or medium.get('type') == 'short_video'):
             ambiguous = True
         dest = data[kind + 's']
-        result = dict(type=kind, owner_id=medium['owner_id'], media_id=medium['id'], order=len(dest)+1)
+        result = dict(type=kind, owner_id=medium['owner_id'], media_id=medium['id'], order=position)
+        if kind == 'photo' and not any(isinstance(size, dict) and isinstance(size.get('url'), str)
+                                      for size in (medium.get('sizes') or [])):
+            ambiguous = True
         if kind == 'video':
-            result['embed_url_candidate'] = build_video_embed(result)['embed_url_candidate']
+            result = _video_candidate(result)
+            embed_url = _verified_api_embed(medium)
+            if embed_url:
+                result.update(embed_url=embed_url, embed_verified=True)
         dest.append(result)
     if ambiguous:
         return ExtractResult('review', data, 'ambiguous content or unsupported attachment')
-    return _editorial(data) or ExtractResult('ready', data, '')
+    editorial = _editorial(data)
+    if editorial:
+        return editorial
+    if any(not video['embed_verified'] for video in data['videos']):
+        return ExtractResult('review', data, 'VK video embed requires verification', observation_complete=True)
+    return ExtractResult('ready', data, '', observation_complete=True)
+
+
+def _undated_dom_snapshot(page, post_id):
+    from legacy import volrota_vk_to_wp_v6_4 as legacy_vk
+
+    # The legacy extractor already expanded the selected post before checking its date.
+    data = dict(post_id=post_id)
+    try:
+        post = legacy_vk.locate_vk_post(page, post_id)
+        raw_text, _ = legacy_vk.collect_post_text(post)
+    except Exception:
+        return data
+    data.update(_content(raw_text))
+    try:
+        dom_media = legacy_vk.collect_dom_media(post)
+        media = legacy_vk.extract_media_ids(dom_media.get('attributes', []))
+        data['videos'] = [item for item in media if item['type'] == 'video']
+        data['photos'], _ = legacy_vk.attach_photo_urls(media, dom_media)
+    except Exception:
+        # A partial DOM read still provides the available text for manual review.
+        pass
+    return data
 
 
 class _WallInventory:
@@ -100,6 +167,7 @@ class _WallInventory:
         self.positions = {}
         self.dates = {}
         self.posts = {}
+        self.photo_urls = {}
         self.total = None
         self.inconsistent = False
         self.stop = None
@@ -159,10 +227,87 @@ class _WallInventory:
             self.dates[key] = stamp
             if self.start <= stamp < self.end:
                 self.posts[key] = _api_extraction(item, stamp)
+                for attachment in item.get('attachments', []):
+                    if not isinstance(attachment, dict) or attachment.get('type') != 'photo':
+                        continue
+                    photo = attachment.get('photo') or {}
+                    sizes = photo.get('sizes') or []
+                    if isinstance(sizes, list):
+                        sizes = [size for size in sizes if isinstance(size, dict) and isinstance(size.get('url'), str)]
+                        sizes.sort(key=lambda size: (size.get('width') or 0) * (size.get('height') or 0), reverse=True)
+                        self.photo_urls[(key, photo.get('owner_id'), photo.get('id'))] = [size['url'] for size in sizes]
 
     def complete(self, visible):
         return (not self.inconsistent and self.total is not None and self.total == len(self.positions)
                 and self.total == len(self.dates) and visible.issubset(self.dates))
+
+
+class _SinglePostCapture:
+    """Accept only a matching wall.getById response from this page's main frame."""
+    def __init__(self, post, frame):
+        self.post, self.frame = post, frame
+        self.result = None
+        self.photo_urls = {}
+        self.invalid = False
+        self.stop = None
+
+    def observe(self, response):
+        try:
+            u = urlsplit(response.url)
+            if (u.scheme != 'https' or u.netloc not in ('api.vk.com', 'api.vk.ru')
+                    or u.path != '/method/wall.getById' or response.request.frame != self.frame):
+                return
+            params = parse_qs(u.query)
+            if response.request.method == 'POST':
+                for key, values in parse_qs(response.request.post_data or '').items():
+                    params.setdefault(key, []).extend(values)
+            elif response.request.method != 'GET':
+                return
+            allowed = {'posts', 'extended', 'copy_history_depth', 'v', 'access_token', 'lang', 'fields', 'client_id'}
+            if (set(params) - allowed or params.get('posts') != [self.post[3:]]
+                    or any(len(values) != 1 for values in params.values())):
+                return
+            if response.status >= 400:
+                self.stop = 'auth_required' if response.status == 401 else 'access_restricted'
+                return
+            payload = response.json()
+            if 'error' in payload:
+                code = payload['error'].get('error_code')
+                self.stop = 'auth_required' if code in (5, 14, 17) else 'access_restricted'
+                return
+            items = payload['response']
+            if isinstance(items, dict):
+                items = items.get('items')
+            if not isinstance(items, list) or len(items) != 1 or not isinstance(items[0], dict):
+                self.invalid = True
+                return
+            item = items[0]
+            owner, post_id = map(int, self.post[3:].split('_'))
+            if (type(item.get('owner_id')) is not int or item['owner_id'] != owner
+                    or type(item.get('id')) is not int or item['id'] != post_id
+                    or type(item.get('date')) is not int or item['date'] <= 0):
+                self.invalid = True
+                return
+            stamp = datetime.fromtimestamp(item['date'], timezone.utc)
+            result = _api_extraction(item, stamp)
+            if self.result is not None and self.result != result:
+                self.invalid = True
+                return
+            urls = {}
+            for attachment in item.get('attachments', []):
+                if not isinstance(attachment, dict) or attachment.get('type') != 'photo':
+                    continue
+                photo = attachment.get('photo') or {}
+                sizes = photo.get('sizes') or []
+                if not isinstance(sizes, list):
+                    self.invalid = True
+                    return
+                sizes = [size for size in sizes if isinstance(size, dict) and isinstance(size.get('url'), str)]
+                sizes.sort(key=lambda size: (int(size.get('width') or 0) * int(size.get('height') or 0)), reverse=True)
+                urls[(self.post, photo.get('owner_id'), photo.get('id'))] = [size['url'] for size in sizes]
+            self.result, self.photo_urls = result, urls
+        except Exception:
+            self.invalid = True
 
 
 class VKAdapter:
@@ -174,6 +319,7 @@ class VKAdapter:
             raise ValueError('max_steps must be positive')
         self.page, self.community_url, self.owner, self.max_steps = page, community_url, owner, max_steps
         self.cache = {}
+        self.photo_urls = {}
 
     def scan(self, start: datetime, end: datetime) -> ScanResult:
         if start.utcoffset() is None or end.utcoffset() is None or start >= end:
@@ -218,6 +364,7 @@ class VKAdapter:
         finally:
             self.page.remove_listener('response', inventory.observe)
             self.cache = inventory.posts
+            self.photo_urls = inventory.photo_urls
         return ScanResult(found(), False, 'VK feed completeness cannot be proven')
 
     def extract(self, post: str) -> ExtractResult:
@@ -227,6 +374,8 @@ class VKAdapter:
             return self.cache[post]
         post_id = post[3:]
         target = 'https://vk.ru/wall' + post_id
+        capture = _SinglePostCapture(post, self.page.main_frame)
+        self.page.on('response', capture.observe)
         try:
             if normalize_post_url(target, self.owner) != post:
                 raise ValueError('Noncanonical VK ID')
@@ -238,17 +387,69 @@ class VKAdapter:
                 return ExtractResult('auth_required', None, 'VK authorization or challenge requires operator')
             if normalize_post_url(self.page.url, self.owner) != post:
                 return ExtractResult('review', None, 'VK post redirect')
-            from legacy.volrota_vk_to_wp_v6_4 import snapshot_post, build_video_embed
-            data = snapshot_post(self.page, target, post_id)
+            self.page.wait_for_timeout(1000)
+            if capture.stop:
+                return ExtractResult(capture.stop, None, 'VK post request requires operator')
+            if capture.result is not None and not capture.invalid:
+                self.photo_urls.update(capture.photo_urls)
+                return capture.result
+            from legacy.volrota_vk_to_wp_v6_4 import snapshot_post
+
+            reason = 'VK date and attachment completeness require verification'
+            try:
+                data = snapshot_post(self.page, target, post_id)
+            except RuntimeError as exc:
+                # Legacy exposes date ambiguity as a CLI error instead of returning a snapshot.
+                if 'Укажите проверенную дату через --published-at' not in str(exc):
+                    raise
+                data = _undated_dom_snapshot(self.page, post_id)
+                reason = 'Exact VK publication date unavailable'
             if data.get('post_id') != post_id:
                 raise RuntimeError('VK identity mismatch')
+            for photo in data.get('photos', []):
+                self.photo_urls[(post, photo.get('owner_id'), photo.get('media_id'))] = [item.get('url') for item in photo.get('image_urls', []) if isinstance(item, dict)]
             safe = {k: data[k] for k in ('post_id', 'title', 'text', 'date_source', 'hashtags', 'is_repost') if k in data}
             # A local timestamp with an inferred year or zone cannot establish an instant.
             safe['date_raw'] = data.get('published_at') if data.get('date_source') == 'vk_tooltip' else None
             for name in ('photos', 'videos'):
                 safe[name] = [{k: item[k] for k in ('type', 'owner_id', 'media_id', 'order')} for item in data.get(name, [])]
-            for video in safe['videos']:
-                video['embed_url_candidate'] = build_video_embed(video)['embed_url_candidate']
-            return ExtractResult('review', safe, 'VK date and attachment completeness require verification')
+            safe['videos'] = [_video_candidate(video) for video in safe['videos']]
+            return ExtractResult('review', safe, reason)
         except Exception:
             return ExtractResult('retryable_error', None, 'VK extraction failed or access restricted')
+        finally:
+            self.page.remove_listener('response', capture.observe)
+
+    def photo(self, post, owner_id, media_id):
+        """Fetch one photo using the authenticated context; never expose its URL."""
+        from ..media import MAX_IMAGE_BYTES, MediaError, PhotoAccessError, inspect_image
+        for url in self.photo_urls.get((post, owner_id, media_id), []):
+            if not isinstance(url, str):
+                continue
+            parsed = urlsplit(url)
+            host = (parsed.hostname or '').lower()
+            if (parsed.scheme != 'https' or parsed.username or parsed.password or parsed.port not in (None, 443)
+                    or not any(host == suffix or host.endswith('.' + suffix)
+                               for suffix in ('userapi.com', 'vkuser.net', 'vk-cdn.net'))):
+                continue
+            try:
+                response = self.page.context.request.get(url, headers={'Referer': 'https://vk.ru/'},
+                                                         timeout=30000, max_redirects=0)
+                if response.status in (401, 403, 429):
+                    raise PhotoAccessError('auth_required' if response.status == 401 else 'access_restricted')
+                if response.status != 200:
+                    continue
+                headers = response.headers
+                length = headers.get('content-length')
+                if length is not None:
+                    if not length.isdecimal() or int(length) > MAX_IMAGE_BYTES:
+                        continue
+                    length = int(length)
+                body = response.body()
+                details = inspect_image(body, headers.get('content-type', ''), length)
+                return body, details
+            except PhotoAccessError:
+                raise
+            except Exception:
+                continue
+        raise MediaError('photo unavailable or invalid')

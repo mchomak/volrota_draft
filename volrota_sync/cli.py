@@ -12,6 +12,7 @@ def parser():
     sub = p.add_subparsers(dest='command', required=True)
     for name in ('migrate-db', 'status', 'scheduler', 'reconcile', 'auth-status'):
         sub.add_parser(name)
+    extract = sub.add_parser('extract-one'); extract.add_argument('--post-url', required=True)
     setup = sub.add_parser('auth-setup'); setup.add_argument('service', choices=('vk', 'wordpress'))
     run = sub.add_parser('run-once'); run.add_argument('--dry-run', action='store_true'); run.add_argument('--limit', type=int)
     backfill = sub.add_parser('backfill'); backfill.add_argument('--from', dest='start', type=date.fromisoformat, required=True); backfill.add_argument('--to', dest='end', type=date.fromisoformat, required=True); backfill.add_argument('--dry-run', action='store_true')
@@ -54,6 +55,11 @@ def main(argv=None):
                         results[service] = check_authorization(settings, service, setup=args.command == 'auth-setup')
                 print(json.dumps(results), flush=True)
                 return 0 if all(value == 'ok' for value in results.values()) else 2
+            if args.command == 'extract-one':
+                from .runtime import extract_one
+                result = extract_one(settings, db, args.post_url)
+                print(json.dumps(result, ensure_ascii=False), flush=True)
+                return 0 if result['status'] in ('ready', 'review', 'skipped_editorial', 'done', 'source_changed') else 2
             if args.command == 'status':
                 from sqlalchemy import func, select
                 from .models import SourcePost, SyncRun, WpMapping, SyncCheckpoint

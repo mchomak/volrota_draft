@@ -1,7 +1,7 @@
-﻿"""PostgreSQL state schema; timestamps are timezone-aware."""
+"""PostgreSQL state schema; timestamps are timezone-aware."""
 from datetime import datetime
 from uuid import UUID
-from sqlalchemy import BigInteger, DateTime, ForeignKey, Index, Integer, String, Text, UniqueConstraint, func
+from sqlalchemy import BigInteger, CheckConstraint, DateTime, ForeignKey, Index, Integer, String, Text, UniqueConstraint, func
 from sqlalchemy.dialects.postgresql import JSONB, UUID as PGUUID
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
@@ -37,7 +37,11 @@ class SourcePost(Base):
 
 class PostMedia(Base):
     __tablename__ = 'post_media'
-    __table_args__ = (Index('ix_media_post_position', 'source_post_id', 'position'),)
+    __table_args__ = (Index('ix_media_post_position', 'source_post_id', 'position'),
+                      CheckConstraint('file_size IS NULL OR file_size > 0', name='ck_media_file_size_positive'),
+                      CheckConstraint("sha256 IS NULL OR sha256 ~ '^[0-9a-f]{64}$'", name='ck_media_sha256'),
+                      CheckConstraint("download_status IS NULL OR download_status IN ('pending', 'downloading', 'downloaded', 'failed')", name='ck_media_download_status'),
+                      CheckConstraint("download_status IS DISTINCT FROM 'downloaded' OR (kind = 'photo' AND local_path IS NOT NULL AND file_size IS NOT NULL AND sha256 IS NOT NULL AND content_type IS NOT NULL)", name='ck_media_downloaded_metadata'),)
     id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
     source_post_id: Mapped[int] = fk('source_posts.id')
     kind: Mapped[str] = mapped_column(String(32), nullable=False)
@@ -47,6 +51,8 @@ class PostMedia(Base):
     source_url: Mapped[str | None] = mapped_column(Text)
     embed_url: Mapped[str | None] = mapped_column(Text)
     local_path: Mapped[str | None] = mapped_column(Text)
+    file_size: Mapped[int | None] = mapped_column(BigInteger)
+    content_type: Mapped[str | None] = mapped_column(String(100))
     sha256: Mapped[str | None] = mapped_column(String(64))
     download_status: Mapped[str | None] = mapped_column(String(40))
     wp_attachment_id: Mapped[int | None] = mapped_column(BigInteger)

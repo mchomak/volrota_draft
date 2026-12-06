@@ -31,6 +31,7 @@ class Store:
         return sorted(keys, key=lambda key: not self.pending[key])[:limit]
     def pending_count(self, keys): return sum(self.pending[key] for key in keys)
     def exhausted_count(self): return 0
+    def photo_candidates(self, limit): return []
     def save_post(self, key, extraction):
         self.pending[key] = False
         self.events.append(('post', key, extraction))
@@ -150,3 +151,64 @@ def test_backlog_keeps_its_original_interval_not_current_run():
     vk.extract = lambda key: SimpleNamespace(status='ready', data={'published_at': '2024-06-01T00:00:00+00:00'}, reason='')
     _scan(queue, vk, datetime(2026, 1, 1, tzinfo=timezone.utc), NOW, 1, False, Lock())
     assert queue.events[0][2].status == 'ready'
+
+def test_regular_photo_download_requires_complete_scan_and_proven_wp_absence():
+    from volrota_sync.adapters.wordpress import DuplicateResult
+    key = 'vk:-158520732_1'
+    class WP:
+        def __init__(self, status): self.status = status; self.calls = []
+        def find(self, key, title, body): self.calls.append(key); return DuplicateResult(self.status)
+    class PhotoVK(VK):
+        def extract(self, key): return SimpleNamespace(status='ready', data={'title': 'A', 'text': 'B', 'published_at': '2026-06-01T00:00:00+00:00', 'photos': [{'type': 'photo'}]}, reason='')
+    for complete, wp_status, should_download in [(False, 'absent', False), (True, 'uncertain', False), (True, 'absent', True)]:
+        store, wp = PhotoStore(), WP(wp_status)
+        result = run_once(settings(), DB(), PhotoVK(ScanResult((key,), complete, '')), store=store, wp=wp, now=NOW)
+        assert any(e[0] == 'download' for e in store.events) is should_download
+        if not complete:
+            assert result.status == 'incomplete' and not wp.calls
+        elif wp_status == 'uncertain':
+            assert result.status == 'review' and any(e[0] == 'review' for e in store.events)
+
+def test_regular_photo_queue_runs_oldest_first_and_stops_on_wp_auth():
+    from volrota_sync.adapters.wordpress import DuplicateResult
+    class WP:
+        def __init__(self): self.calls = []
+        def find(self, key, title, body):
+            self.calls.append(key)
+            return DuplicateResult('auth_required')
+    keys = ('vk:-158520732_2', 'vk:-158520732_1')
+    class PhotoVK(VK):
+        def extract(self, key):
+            day = '02' if key.endswith('_2') else '01'
+            return SimpleNamespace(status='ready', data={'title': 'A', 'text': 'B', 'published_at': f'2026-06-{day}T00:00:00+00:00', 'photos': [{'type': 'photo'}]}, reason='')
+    store, wp = PhotoStore(), WP()
+    result = run_once(settings(), DB(), PhotoVK(ScanResult(keys, True, '')), store=store, wp=wp, now=NOW)
+    assert wp.calls == [keys[1]]
+    assert result.status == 'auth_required'
+    assert not any(e[0] in ('download', 'checkpoint', 'review') for e in store.events)
+
+
+class PhotoStore(Store):
+    def __init__(self):
+        super().__init__()
+        self.photos = {}
+
+    def save_post(self, key, extraction):
+        super().save_post(key, extraction)
+        if extraction.status == 'ready' and extraction.data.get('photos'):
+            data = extraction.data
+            self.photos[key] = (key, datetime.fromisoformat(data['published_at']), data['title'], data['text'])
+            return True
+        return False
+
+    def photo_candidates(self, limit):
+        return sorted(self.photos.values(), key=lambda row: (row[1], int(row[0].rsplit('_', 1)[1])))[:limit]
+
+    def photo_review(self, key, reason):
+        self.events.append(('review', key, reason))
+        self.photos.pop(key)
+
+    def download_photos(self, key, vk, lock):
+        self.events.append(('download', key))
+        self.photos.pop(key)
+        return (1, 0)

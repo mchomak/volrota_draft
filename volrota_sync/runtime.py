@@ -1,5 +1,6 @@
 """Read-only synchronization under the PostgreSQL advisory lock."""
 from contextlib import contextmanager, nullcontext
+from collections import Counter
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from hashlib import sha256
@@ -17,6 +18,8 @@ from .browser import browser_page
 from .models import PostMedia, SourcePost, SyncCheckpoint, SyncRun
 
 RETRY_EXHAUSTED = datetime.max.replace(tzinfo=timezone.utc)
+PHOTOS_PENDING = 'photos pending verification'
+WP_ABSENCE_UNCERTAIN = 'WordPress duplicate check did not establish absence; manual review required'
 
 
 @dataclass(frozen=True)
@@ -40,6 +43,16 @@ def content_hashes(data):
              [(m['type'], m['owner_id'], m['media_id']) for m in data.get('photos', []) + data.get('videos', [])]]
     encoded = json.dumps(parts, ensure_ascii=False, separators=(',', ':')).encode()
     return sha256(encoded).hexdigest(), sha256(body.encode()).hexdigest()
+
+
+def media_order(data):
+    """Return proven combined attachment order, or None for ambiguous old snapshots."""
+    media = data.get('photos', []) + data.get('videos', [])
+    positions = [item.get('order') for item in media]
+    if any(type(position) is not int for position in positions) or sorted(positions) != list(range(1, len(media) + 1)):
+        return None
+    return tuple((item['type'], item['owner_id'], item['media_id'])
+                 for item in sorted(media, key=lambda item: item['order']))
 
 
 class RuntimeStore:
@@ -136,12 +149,13 @@ class RuntimeStore:
             return [f'vk:{owner}_{n}' for n in posts]
 
     def pending_count(self, keys):
+        # A fresh sighting queues a recheck, but does not erase the previous read.
         with self.db.session() as s:
             return s.scalar(select(func.count()).select_from(SourcePost).where(
                 SourcePost.source == 'vk', SourcePost.owner_id == self.settings.vk_owner_id, SourcePost.status.not_in(('writing', 'wp_uncertain', 'excluded', 'pending')),
                 or_(SourcePost.next_retry_at.is_(None), SourcePost.next_retry_at < RETRY_EXHAUSTED),
                 or_(SourcePost.status.in_(('discovered', 'retryable_error')),
-                    SourcePost.last_seen_at > SourcePost.updated_at, SourcePost.next_retry_at.is_not(None))))
+                    SourcePost.next_retry_at.is_not(None))))
 
     def exhausted_count(self):
         with self.db.session() as s:
@@ -162,6 +176,18 @@ class RuntimeStore:
             data = extraction.data
             snapshot = dict(post.snapshot or {})
             meta = dict(snapshot.get('_sync') or {})
+            observation_complete = extraction.observation_complete or extraction.status == 'ready'
+            confirmed = post.content_hash and (post.status in ('ready', 'skipped_editorial') or meta.get('ready_after_photos')
+                                               or meta.get('confirmed_extraction'))
+            if (extraction.status in ('review', 'outside') and confirmed and not observation_complete
+                    and post.status not in ('done', 'source_changed', 'duplicate_candidate')):
+                post.next_retry_at = None
+                meta.pop('read_failures', None)
+                meta.pop('read_issue', None)
+                meta['confirmed_extraction'] = True
+                post.status, post.reason = 'review', extraction.reason or 'source observation requires review'
+                post.snapshot = {**snapshot, '_sync': meta, 'observed_change': data}
+                return
             if data is None:
                 if extraction.status == 'retryable_error':
                     attempts = int(meta.get('read_failures', 0)) + 1
@@ -193,24 +219,172 @@ class RuntimeStore:
             digest, body_hash = content_hashes(data)
             changed = (post.content_hash and (post.content_hash != digest or
                        (post.snapshot or {}).get('published_at') != data.get('published_at')))
-            if changed or post.status in ('done', 'source_changed', 'duplicate_candidate'):
+            if post.status in ('done', 'source_changed', 'duplicate_candidate'):
+                previous_order = media_order(snapshot)
+                observed_order = media_order(data)
+                order_unknown = previous_order is None or observed_order is None
+                changed = changed or order_unknown or previous_order != observed_order
                 if changed or (post.status == 'done' and not post.content_hash):
                     post.status, post.reason = 'source_changed', 'source observation requires editorial comparison'
                     post.snapshot = {**(post.snapshot or {}), '_sync': meta, 'observed_change': data}
                 return
+            existing = s.scalars(select(PostMedia).where(PostMedia.source_post_id == post.id)
+                                 .order_by(PostMedia.position, PostMedia.id)).all()
+            counts = Counter((item['type'], item['owner_id'], item['media_id'])
+                             for item in data.get('photos', []) + data.get('videos', []))
+            for row in existing:
+                identity = (row.kind, row.vk_owner_id, row.vk_media_id)
+                if counts[identity]:
+                    counts[identity] -= 1
+                elif row.local_path or row.wp_attachment_id:
+                    post.status, post.reason = 'review', 'removed media has retained files; manual review required'
+                    post.snapshot = {**snapshot, '_sync': meta, 'observed_change': data}
+                    return
             post.content_hash, post.body_hash = digest, body_hash
             post.title, post.body_text = data.get('title'), data.get('text')
-            post.snapshot, post.status, post.reason = {**data, '_sync': meta}, extraction.status, extraction.reason or None
+            if observation_complete:
+                meta['confirmed_extraction'] = True
+            else:
+                meta.pop('confirmed_extraction', None)
+            if extraction.status == 'ready' and data.get('photos'):
+                meta['ready_after_photos'] = True
+                previous_order = media_order(snapshot)
+                same_media = previous_order is not None and previous_order == media_order(data)
+                existing_photos = [row for row in existing if row.kind == 'photo']
+                verified = (post.status == 'ready' and len(existing_photos) == len(data['photos'])
+                            and all(row.download_status == 'downloaded' for row in existing_photos))
+                if changed or not same_media or not (verified or post.reason == WP_ABSENCE_UNCERTAIN):
+                    post.status, post.reason = 'review', PHOTOS_PENDING
+                post.snapshot = {**data, '_sync': meta}
+            else:
+                meta.pop('ready_after_photos', None)
+                post.snapshot, post.status, post.reason = {**data, '_sync': meta}, extraction.status, extraction.reason or None
             post.date_source = data.get('date_source')
             post.date_raw = data.get('published_at') or data.get('date_raw')
-            if data.get('published_at'):
-                observed = datetime.fromisoformat(data['published_at'])
-                post.source_published_at = observed if observed.utcoffset() is not None else None
-            s.execute(delete(PostMedia).where(PostMedia.source_post_id == post.id))
-            for position, medium in enumerate(data.get('photos', []) + data.get('videos', []), 1):
-                s.add(PostMedia(source_post_id=post.id, kind=medium['type'], position=position,
-                                vk_owner_id=medium['owner_id'], vk_media_id=medium['media_id'],
-                                embed_url=medium.get('embed_url_candidate')))
+            observed = datetime.fromisoformat(data['published_at']) if data.get('published_at') else None
+            post.source_published_at = observed if observed is not None and observed.utcoffset() is not None else None
+            # Match repeated identities by occurrence, retaining IDs and download state.
+            by_identity = {}
+            for row in existing:
+                by_identity.setdefault((row.kind, row.vk_owner_id, row.vk_media_id), []).append(row)
+            media = data.get('photos', []) + data.get('videos', [])
+            media = sorted(enumerate(media), key=lambda pair: (pair[1].get('order', pair[0] + 1), pair[0]))
+            for position, (_, medium) in enumerate(media, 1):
+                identity = (medium['type'], medium['owner_id'], medium['media_id'])
+                matches = by_identity.get(identity, [])
+                embed_url = medium.get('embed_url') if medium.get('embed_verified') is True else None
+                if matches:
+                    row = matches.pop(0)
+                    row.position = position
+                    row.embed_url = embed_url
+                else:
+                    s.add(PostMedia(source_post_id=post.id, kind=identity[0], position=position,
+                                    vk_owner_id=identity[1], vk_media_id=identity[2],
+                                    embed_url=embed_url))
+            leftovers = [row for rows in by_identity.values() for row in rows]
+            for row in leftovers:
+                s.delete(row)
+            return post.status == 'review' and post.reason == PHOTOS_PENDING
+
+    def photo_candidates(self, limit):
+        owner = self.settings.vk_owner_id
+        has_photos = select(PostMedia.id).where(PostMedia.source_post_id == SourcePost.id,
+                                                PostMedia.kind == 'photo').exists()
+        with self.db.session() as s:
+            rows = s.execute(select(SourcePost.post_id, SourcePost.source_published_at,
+                                    SourcePost.title, SourcePost.body_text).where(
+                SourcePost.source == 'vk', SourcePost.owner_id == owner,
+                SourcePost.status == 'review', SourcePost.reason == PHOTOS_PENDING,
+                SourcePost.source_published_at.is_not(None), SourcePost.next_retry_at.is_(None), has_photos,
+                SourcePost.snapshot.contains({'_sync': {'ready_after_photos': True}}),
+            ).order_by(SourcePost.source_published_at, SourcePost.post_id).limit(limit)).all()
+            return [(f'vk:{owner}_{post_id}', stamp, title, body) for post_id, stamp, title, body in rows]
+
+    def photo_review(self, key, reason):
+        post_id, = self._ids((key,))
+        with self.db.session() as s:
+            post = s.scalar(select(SourcePost).where(SourcePost.source == 'vk',
+                SourcePost.owner_id == self.settings.vk_owner_id, SourcePost.post_id == post_id).with_for_update())
+            if post and post.status == 'review' and post.reason == PHOTOS_PENDING:
+                post.reason = reason
+
+    def download_photos(self, key, adapter, lock):
+        """Persist expected bytes before writing, then verify the file before readiness."""
+        from . import media
+        post_id, = self._ids((key,))
+        lock.assert_held()
+        with self.db.session() as s:
+            post = s.scalar(select(SourcePost).where(SourcePost.source == 'vk',
+                SourcePost.owner_id == self.settings.vk_owner_id, SourcePost.post_id == post_id))
+            if post is None or post.status in ('done', 'writing', 'wp_uncertain', 'excluded', 'pending', 'source_changed'):
+                raise ValueError('post unavailable for photo download')
+            db_post_id = post.id
+            rows = s.scalars(select(PostMedia).where(PostMedia.source_post_id == post.id,
+                PostMedia.kind == 'photo').order_by(PostMedia.position, PostMedia.id)).all()
+            ids = [row.id for row in rows]
+        downloaded = failed = 0
+        for row_id in ids:
+            lock.assert_held()
+            try:
+                with self.db.session() as s:
+                    row = s.get(PostMedia, row_id)
+                    owner, identity = row.vk_owner_id, row.vk_media_id
+                    expected = (media.ImageDetails(row.file_size, row.sha256, row.content_type)
+                                if row.file_size and row.sha256 and row.content_type else None)
+                root, destination = media.media_path(self.settings.media_dir, db_post_id, row_id)
+                if destination.exists():
+                    if expected is None or destination.stat().st_size != expected.size:
+                        raise media.MediaError('unverified existing photo')
+                    body = destination.read_bytes()
+                    if media.inspect_image(body, expected.content_type, expected.size) != expected:
+                        raise media.MediaError('existing photo differs from recorded checksum')
+                else:
+                    body, expected = adapter.photo(key, owner, identity)
+                    lock.assert_held()
+                    with self.db.session() as s:
+                        row = s.get(PostMedia, row_id, with_for_update=True)
+                        row.file_size, row.sha256, row.content_type = expected.size, expected.sha256, expected.content_type
+                        row.download_status = 'downloading'
+                        row.local_path = destination.relative_to(root).as_posix()
+                    lock.assert_held()
+                    media.store_image(self.settings.media_dir, db_post_id, row_id, body, expected)
+                    if (not destination.is_file() or destination.is_symlink()
+                            or destination.stat().st_size != expected.size
+                            or media.inspect_image(destination.read_bytes(), expected.content_type, expected.size) != expected):
+                        raise media.MediaError('stored photo failed integrity verification')
+                lock.assert_held()
+                with self.db.session() as s:
+                    row = s.get(PostMedia, row_id, with_for_update=True)
+                    if (row.file_size, row.sha256, row.content_type) != (expected.size, expected.sha256, expected.content_type):
+                        raise media.MediaError('photo metadata changed')
+                    row.local_path = destination.relative_to(root).as_posix()
+                    row.download_status = 'downloaded'
+                downloaded += 1
+            except media.PhotoAccessError as exc:
+                lock.assert_held()
+                with self.db.session() as s:
+                    row = s.get(PostMedia, row_id, with_for_update=True)
+                    row.download_status = 'failed'
+                    post = s.get(SourcePost, db_post_id, with_for_update=True)
+                    post.status, post.reason = 'review', f'VK photo access stopped: {exc.status}'
+                exc.downloaded, exc.failed = downloaded, failed + 1
+                raise
+            except (media.MediaError, OSError):
+                lock.assert_held()
+                with self.db.session() as s:
+                    row = s.get(PostMedia, row_id, with_for_update=True)
+                    row.download_status = 'failed'
+                    post = s.get(SourcePost, db_post_id, with_for_update=True)
+                    post.status, post.reason = 'review', 'photo unavailable or failed integrity verification'
+                failed += 1
+        if ids and not failed:
+            lock.assert_held()
+            with self.db.session() as s:
+                post = s.get(SourcePost, db_post_id, with_for_update=True)
+                meta = (post.snapshot or {}).get('_sync', {})
+                if meta.get('ready_after_photos') and post.status == 'review' and post.reason == PHOTOS_PENDING:
+                    post.status, post.reason = 'ready', None
+        return downloaded, failed
 
     def complete_scan(self, run_id, end):
         with self.db.session() as s:
@@ -227,7 +401,79 @@ def _vk_session(settings):
         yield VKAdapter(page=page, community_url=settings.vk_community_url, owner=settings.vk_owner_id)
 
 
-def _scan(store, vk, start, end, limit, dry_run, lock):
+@contextmanager
+def _wp_session(settings):
+    from .adapters.wordpress import WordPressAdapter
+    with browser_page(settings, 'wordpress') as page:
+        yield WordPressAdapter(page=page, site=settings.wp_base_url)
+
+
+def extract_one(settings, db, url):
+    from .adapters.vk import normalize_post_url
+    key = normalize_post_url(url, settings.vk_owner_id)
+    store = RuntimeStore(db, settings)
+    with db.run_lock() as lock:
+        if not lock:
+            raise RuntimeError('another run holds the lock')
+        lock.assert_held()
+        with _vk_session(settings) as adapter:
+            result = adapter.extract(key)
+            if result.status in ('auth_required', 'access_restricted'):
+                return {'source_key': key, 'status': result.status, 'photos': 0, 'videos': 0,
+                        'downloaded': 0, 'failed': 0}
+            lock.assert_held()
+            store.discover([key])
+            store.save_post(key, result)
+            post_id, = store._ids((key,))
+            with db.session() as s:
+                post = s.scalar(select(SourcePost).where(SourcePost.source == 'vk',
+                    SourcePost.owner_id == settings.vk_owner_id, SourcePost.post_id == post_id))
+                status = post.status
+                preserved = 'observed_change' in (post.snapshot or {})
+            downloaded = failed = 0
+            stop_status = None
+            if result.data and not preserved and status in ('ready', 'review', 'skipped_editorial'):
+                from .media import PhotoAccessError
+                try:
+                    downloaded, failed = store.download_photos(key, adapter, lock)
+                except PhotoAccessError as exc:
+                    stop_status = exc.status
+                    downloaded, failed = exc.downloaded, exc.failed
+            lock.assert_held()
+            with db.session() as s:
+                post = s.scalar(select(SourcePost).where(SourcePost.source == 'vk',
+                    SourcePost.owner_id == settings.vk_owner_id, SourcePost.post_id == post_id))
+                rows = s.scalars(select(PostMedia).where(PostMedia.source_post_id == post.id)).all()
+                return {'source_key': key, 'status': stop_status or post.status,
+                        'photos': sum(row.kind == 'photo' for row in rows),
+                        'videos': sum(row.kind == 'video' for row in rows),
+                        'downloaded': downloaded, 'failed': failed}
+
+
+def _extract_observation(store, vk, key, start, end, dry_run, lock):
+    lock.assert_held()
+    extraction = vk.extract(key)
+    if extraction.status in ('auth_required', 'access_restricted'):
+        return extraction
+    data = extraction.data or {}
+    published_at = data.get('published_at')
+    stamp = datetime.fromisoformat(published_at) if published_at else None
+    if stamp is not None and stamp.utcoffset() is not None:
+        lock.assert_held()
+        intervals = [(start, end)] if dry_run else store.intervals(key)
+        observation_complete = getattr(extraction, 'observation_complete', False)
+        if not intervals:
+            return ExtractResult('review', data, 'discovery interval unavailable; manual review required',
+                                 observation_complete=observation_complete)
+        if not any(left <= stamp < right for left, right in intervals):
+            return ExtractResult('outside', data, 'source date outside discovery intervals',
+                                 observation_complete=observation_complete)
+    elif extraction.status == 'ready' and data.get('photos'):
+        return ExtractResult('review', data, 'exact source date unavailable; manual review required')
+    return extraction
+
+
+def _scan(store, vk, start, end, limit, dry_run, lock, wp_session=None):
     lock.assert_held()
     result = vk.scan(start, end)
     keys = tuple(dict.fromkeys(result.posts))
@@ -240,28 +486,21 @@ def _scan(store, vk, start, end, limit, dry_run, lock):
     candidates = keys[:limit] if dry_run else store.candidates(keys, limit)
     counters = dict(ready=0, review=0, skipped=0)
     failed = False
+    observed_photos = set()
     for key in candidates:
-        lock.assert_held()
-        extraction = vk.extract(key)
+        extraction = _extract_observation(store, vk, key, start, end, dry_run, lock)
         if extraction.status in ('auth_required', 'access_restricted'):
             return RunResult(extraction.status, len(keys), extraction.reason, new, **counters)
-        data = extraction.data or {}
-        if data.get('published_at'):
-            stamp = datetime.fromisoformat(data['published_at'])
-            lock.assert_held()
-            intervals = [(start, end)] if dry_run else store.intervals(key)
-            if stamp.utcoffset() is not None:
-                if not intervals:
-                    extraction = ExtractResult('review', data, 'discovery interval unavailable; manual review required')
-                elif not any(left <= stamp < right for left, right in intervals):
-                    extraction = ExtractResult('outside', data, 'source date outside discovery intervals')
+        pending_photo = False
         if not dry_run:
             lock.assert_held()
-            store.save_post(key, extraction)
+            pending_photo = store.save_post(key, extraction)
+            if pending_photo:
+                observed_photos.add(key)
         if extraction.status == 'retryable_error':
             failed = True
         if extraction.status in ('ready', 'review'):
-            counters[extraction.status] += 1
+            counters['review' if pending_photo else extraction.status] += 1
         elif extraction.status in ('skipped_editorial', 'outside'):
             counters['skipped'] += 1
     lock.assert_held()
@@ -271,11 +510,46 @@ def _scan(store, vk, start, end, limit, dry_run, lock):
         counters['review'] += store.exhausted_count()
     if not result.complete or pending or failed:
         return RunResult('incomplete', len(keys), result.reason or 'discovered posts remain queued', new, **counters)
-    status = 'review' if counters['review'] else ('processed' if new or candidates else 'no_new_posts')
+    photo_candidates = store.photo_candidates(limit) if not dry_run and wp_session is not None else []
+    if photo_candidates:
+        from .media import PhotoAccessError
+        with wp_session() as wp:
+            for key, stamp, title, body in photo_candidates:
+                if key not in observed_photos:
+                    counters['review'] += 1
+                    extraction = _extract_observation(store, vk, key, start, end, False, lock)
+                    if extraction.status in ('auth_required', 'access_restricted'):
+                        return RunResult(extraction.status, len(keys), extraction.reason, new, **counters)
+                    lock.assert_held()
+                    still_pending = store.save_post(key, extraction)
+                    if extraction.status == 'retryable_error':
+                        return RunResult('incomplete', len(keys), extraction.reason, new, **counters)
+                    if not still_pending:
+                        continue
+                    data = extraction.data
+                    if datetime.fromisoformat(data['published_at']) != stamp:
+                        return RunResult('incomplete', len(keys), 'source date changed; photo queue will be reordered', new, **counters)
+                    title, body = data.get('title'), data.get('text')
+                lock.assert_held()
+                duplicate = wp.find(key, title or '', body or '')
+                lock.assert_held()
+                if duplicate.status == 'auth_required':
+                    return RunResult('auth_required', len(keys), duplicate.reason, new, **counters)
+                if duplicate.status != 'absent':
+                    store.photo_review(key, WP_ABSENCE_UNCERTAIN)
+                    continue
+                try:
+                    downloaded, photo_failures = store.download_photos(key, vk, lock)
+                except PhotoAccessError as exc:
+                    return RunResult(exc.status, len(keys), 'VK photo access stopped', new, **counters)
+                if downloaded and not photo_failures:
+                    counters['review'] -= 1
+                    counters['ready'] += 1
+    status = 'review' if counters['review'] else ('processed' if new or candidates or photo_candidates else 'no_new_posts')
     return RunResult(status, len(keys), '', new, **counters)
 
 
-def run_once(settings, db, vk=None, *, store=None, trigger='manual', dry_run=False, limit=None, now=None, start=None, end=None):
+def run_once(settings, db, vk=None, *, store=None, wp=None, trigger='manual', dry_run=False, limit=None, now=None, start=None, end=None):
     store = store or RuntimeStore(db, settings)
     now = now or datetime.now(timezone.utc)
     run_id = store.start_run(trigger, settings.browser_mode)
@@ -291,7 +565,8 @@ def run_once(settings, db, vk=None, *, store=None, trigger='manual', dry_run=Fal
                 end = end or now
                 lock.assert_held()
                 with (nullcontext(vk) if vk is not None else _vk_session(settings)) as scanner:
-                    scanned = _scan(store, scanner, start, end, min(limit or settings.max_posts_per_run, settings.max_posts_per_run), dry_run, lock)
+                    scanned = _scan(store, scanner, start, end, min(limit or settings.max_posts_per_run, settings.max_posts_per_run), dry_run, lock,
+                                    (lambda: nullcontext(wp)) if wp is not None else (lambda: _wp_session(settings)))
                 if scanned.status in ('review', 'processed', 'no_new_posts') and not dry_run and trigger != 'backfill':
                     lock.assert_held()
                     store.complete_scan(run_id, end)
