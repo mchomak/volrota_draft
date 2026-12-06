@@ -18,7 +18,7 @@ CHALLENGE = (
 @contextmanager
 def browser_page(settings, service, *, headed=False):
     from playwright.sync_api import sync_playwright
-    from volrota_vk_to_wp_v6_4 import block_media_request
+    from legacy.volrota_vk_to_wp_v6_4 import block_media_request
     if service not in ('vk', 'wordpress'):
         raise ValueError('unknown browser profile')
     profile = settings.browser_profile_dir / service

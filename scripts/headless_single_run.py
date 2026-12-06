@@ -9,8 +9,8 @@ from urllib.parse import urlparse
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-import volrota_bulk_v12 as bulk
-import volrota_vk_to_wp_v6_4 as legacy
+from legacy import volrota_bulk_v12 as bulk
+from legacy import volrota_vk_to_wp_v6_4 as legacy
 
 POST_ID = '-158520732_22626'
 POST_URL = 'https://vk.ru/wall' + POST_ID

@@ -24,7 +24,7 @@ from html import unescape
 from collections import Counter
 import unicodedata
 
-BASE = Path(__file__).resolve().parent
+BASE = Path(__file__).resolve().parents[1]
 OWNER = '-158520732'
 COMMUNITY = 'https://vk.ru/volrota'
 DEFAULT_START = '2026-01-15'
@@ -1031,7 +1031,7 @@ def main():
         if hasattr(stream, 'reconfigure'):
             stream.reconfigure(errors='backslashreplace')
     parser=argparse.ArgumentParser(description=__doc__)
-    settings_path = BASE / 'volrota_bulk_v12_settings.json'
+    settings_path = Path(__file__).with_name('volrota_bulk_v12_settings.json')
     try:
         settings = json.loads(settings_path.read_text(encoding='utf-8')) if settings_path.exists() else {}
         default_start = date.fromisoformat(settings.get('from', DEFAULT_START))
@@ -1063,7 +1063,7 @@ def main():
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except OSError:
         raise RuntimeError('Another bulk process is running')
-    import volrota_vk_to_wp_v6_4 as v
+    from legacy import volrota_vk_to_wp_v6_4 as v
     if args.mode == 'setup':
         return setup_browser(v)
     if args.mode == 'single':

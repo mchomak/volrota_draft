@@ -4,4 +4,10 @@
 
 Состояние предполагается хранить в PostgreSQL, профиль браузера — в отдельном постоянном томе. Реализация использует только один механизм планирования внутри сервиса; не добавляйте cron или systemd timer. Проверка advisory lock не исключает его потерю непосредственно перед внешним действием; параллельность не гарантированно исключена. Live-проверка на Ubuntu и запись в production не выполнялись. Исторические очереди V11 и V12 не продолжаются автоматически и требуют отдельной сверки.
 
-Документы: [схема БД](docs/DATABASE_SCHEMA.md), [развёртывание](docs/DEPLOYMENT.md), [операции](docs/OPERATIONS.md), [отчёт о проверках](docs/TEST_REPORT.md), [аудит](docs/IMPLEMENTATION_AUDIT.md).
+Поэтапное [ТЗ на завершение сервиса](docs/SERVICE_SPEC.md) определяет порядок реализации и приёмку.
+
+Рабочий пакет находится в `volrota_sync/`, миграции — в `alembic/`, тесты — в `tests/`. Для локальной проверки используйте `python -m pytest -q`. Интеграционные тесты требуют отдельной тестовой PostgreSQL.
+
+Прежние ручные сценарии находятся в [legacy/](legacy/README.md), их документы — в [docs/archive/](docs/archive/). Утилиты диагностики находятся в `scripts/`. Для сборки образа чтения VK используйте `docker compose -f docker/headless/compose.headless-test.yaml build probe`.
+
+Документы по текущей реализации: [схема БД](docs/DATABASE_SCHEMA.md), [развёртывание](docs/DEPLOYMENT.md), [операции](docs/OPERATIONS.md), [отчёт о проверках](docs/TEST_REPORT.md), [аудит](docs/IMPLEMENTATION_AUDIT.md).

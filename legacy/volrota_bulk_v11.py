@@ -902,7 +902,7 @@ def main():
         print('Автовосстановление: '+args.accept_existing,flush=True)
     print('Volrota Bulk V11: сохранение одним нажатием, ожидание до 90 с, проверка по ID черновика',flush=True)
     sys.path.insert(0, str(BASE))
-    import volrota_vk_to_wp_v6_4 as v
+    from legacy import volrota_vk_to_wp_v6_4 as v
     if args.mode=='scan': return scan(v,folder,state,args.start,args.end,args.max_steps)
     return do_import(v,folder,state,args.start,args.end,args.limit,args.retry_uncertain,args.accept_existing,args.existing_url)
 

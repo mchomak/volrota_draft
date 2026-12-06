@@ -3,8 +3,12 @@
 !requirements.txt
 !requirements-service.txt
 !alembic.ini
-!volrota_bulk_v12.py
-!volrota_vk_to_wp_v6_4.py
+!legacy/
+!legacy/__init__.py
+!legacy/volrota_bulk_v12.py
+!legacy/volrota_vk_to_wp_v6_4.py
+!scripts/
+!scripts/headless_probe.py
 !volrota_sync/
 !volrota_sync/**
 !alembic/

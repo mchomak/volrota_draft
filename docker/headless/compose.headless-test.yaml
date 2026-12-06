@@ -1,8 +1,8 @@
 ﻿services:
   probe:
     build:
-      context: .
-      dockerfile: Dockerfile.headless-test
+      context: ../..
+      dockerfile: docker/headless/Dockerfile.headless-test
     init: true
     shm_size: 1gb
     volumes:

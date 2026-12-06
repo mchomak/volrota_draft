@@ -35,7 +35,7 @@ class BrowserDiscoveryTests(unittest.TestCase):
         page = self.page
         page.url = 'https://vk.ru/wall-158520732_7'
         snapshot = {'post_id': '-158520732_7', 'title': 'News', 'text': 'Full text', 'published_at': '2024-01-01T10:00:00', 'diagnostics': {'secret': 'x'}, 'photos': [], 'videos': []}
-        with patch('volrota_vk_to_wp_v6_4.snapshot_post', return_value=snapshot):
+        with patch('legacy.volrota_vk_to_wp_v6_4.snapshot_post', return_value=snapshot):
             result = VKAdapter(page=page).extract('vk:-158520732_7')
         self.assertEqual(result.status, 'review')
         self.assertEqual(result.data['title'], 'News')

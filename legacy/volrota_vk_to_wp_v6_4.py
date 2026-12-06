@@ -21,7 +21,7 @@ from urllib.parse import parse_qs, urlencode, urlparse
 from playwright.sync_api import sync_playwright, TimeoutError as PWTimeout
 
 
-BASE = Path(__file__).resolve().parent
+BASE = Path(__file__).resolve().parents[1]
 SITE = "https://volrota.ru"
 DEFAULT_CATEGORY = "Новости Движения"
 MAX_IMAGE_BYTES = 30 * 1024 * 1024

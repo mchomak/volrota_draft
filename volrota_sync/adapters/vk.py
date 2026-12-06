@@ -43,8 +43,8 @@ class ExtractResult:
 
 
 def _content(raw):
-    from volrota_vk_to_wp_v6_4 import clean_text, extract_title, normalize_tags, remove_tag_only_lines
-    from volrota_bulk_v12 import canonical_tags
+    from legacy.volrota_vk_to_wp_v6_4 import clean_text, extract_title, normalize_tags, remove_tag_only_lines
+    from legacy.volrota_bulk_v12 import canonical_tags
     raw = clean_text(raw)
     lines = raw.splitlines()
     tags = ['#ВолонтерскаяРота']
@@ -56,7 +56,7 @@ def _content(raw):
 
 
 def _editorial(data):
-    from volrota_vk_to_wp_v6_4 import GREETING_RE, should_skip_post
+    from legacy.volrota_vk_to_wp_v6_4 import GREETING_RE, should_skip_post
     reasons = should_skip_post(data)
     if not reasons and GREETING_RE.search(re.sub(r'^\W+', '', data.get('title') or '')):
         reasons.append('editorial greeting')
@@ -64,7 +64,7 @@ def _editorial(data):
 
 
 def _api_extraction(item, stamp):
-    from volrota_vk_to_wp_v6_4 import build_video_embed
+    from legacy.volrota_vk_to_wp_v6_4 import build_video_embed
     raw = item.get('text')
     data = dict(post_id=f"{item['owner_id']}_{item['id']}", published_at=stamp.isoformat(),
                 date_source='vk_wall_timestamp', timezone='UTC', photos=[], videos=[],
@@ -181,7 +181,7 @@ class VKAdapter:
         self.cache = {}
         if self.page is None:
             return ScanResult((), False, 'VK browser backend unavailable')
-        from volrota_bulk_v12 import SCAN_JS
+        from legacy.volrota_bulk_v12 import SCAN_JS
         inventory = _WallInventory(self.owner, start, end, self.page.main_frame)
         visible = set()
         def found():
@@ -238,7 +238,7 @@ class VKAdapter:
                 return ExtractResult('auth_required', None, 'VK authorization or challenge requires operator')
             if normalize_post_url(self.page.url, self.owner) != post:
                 return ExtractResult('review', None, 'VK post redirect')
-            from volrota_vk_to_wp_v6_4 import snapshot_post, build_video_embed
+            from legacy.volrota_vk_to_wp_v6_4 import snapshot_post, build_video_embed
             data = snapshot_post(self.page, target, post_id)
             if data.get('post_id') != post_id:
                 raise RuntimeError('VK identity mismatch')

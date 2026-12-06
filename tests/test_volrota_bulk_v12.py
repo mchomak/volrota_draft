@@ -7,7 +7,7 @@ from unittest.mock import patch
 from types import SimpleNamespace
 from pathlib import Path
 from datetime import date
-import volrota_bulk_v12 as bulk
+from legacy import volrota_bulk_v12 as bulk
 
 
 class V12Tests(unittest.TestCase):

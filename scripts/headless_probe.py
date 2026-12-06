@@ -80,7 +80,7 @@ def run(args):
 
     from playwright.sync_api import sync_playwright
     sys.path.insert(0, str(ROOT))
-    import volrota_vk_to_wp_v6_4 as legacy
+    from legacy import volrota_vk_to_wp_v6_4 as legacy
     start = time.monotonic()
     with sync_playwright() as playwright:
         context = playwright.chromium.launch_persistent_context(

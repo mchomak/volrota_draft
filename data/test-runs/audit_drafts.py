@@ -4,8 +4,8 @@ from urllib.parse import urlencode, urljoin, urlparse, parse_qs
 from difflib import SequenceMatcher
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-import volrota_bulk_v12 as b
-import volrota_vk_to_wp_v6_4 as v
+from legacy import volrota_bulk_v12 as b
+from legacy import volrota_vk_to_wp_v6_4 as v
 
 base = Path(__file__).resolve().parents[2]
 folder = base / 'bulk_v12_2026-10-01_2026-10-31'

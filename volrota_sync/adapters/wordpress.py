@@ -114,7 +114,7 @@ class WordPressAdapter:
             page += 1
 
     def _find(self, nonce, post_id, title, body_text):
-        from volrota_bulk_v12 import normalized_body
+        from legacy.volrota_bulk_v12 import normalized_body
         matches, candidates, seen = [], [], set()
         for status in _STATUSES:
             for row in self._collection('posts', nonce, status=status, context='edit',
@@ -185,7 +185,7 @@ class WordPressAdapter:
 
     def _prepare(self, payload, nonce):
         from volrota_sync.runtime import content_hashes
-        from volrota_vk_to_wp_v6_4 import build_video_embed, compose_post_html
+        from legacy.volrota_vk_to_wp_v6_4 import build_video_embed, compose_post_html
         post_id = _post_id(payload['source_key'])
         title = payload['title']
         body = payload.get('body_text', payload.get('text'))
