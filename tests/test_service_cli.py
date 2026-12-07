@@ -8,6 +8,83 @@ def test_unsupported_reconcile_reports_blocked(capsys):
     assert main(['reconcile']) != 0
     assert 'unavailable' in capsys.readouterr().err.lower()
 
+
+def test_reconcile_cli_delegates_read_and_explicit_confirmation(monkeypatch, capsys):
+    from types import SimpleNamespace
+    from volrota_sync import cli, config, db
+    from uuid import UUID
+    monkeypatch.setattr(config.Settings, 'from_env', lambda: SimpleNamespace(database_url='unused'))
+    class Database:
+        def __init__(self, url): self.engine = SimpleNamespace(dispose=lambda: None)
+    monkeypatch.setattr(db, 'Database', Database)
+    seen = []
+    monkeypatch.setattr(cli, 'reconcile', lambda settings, database, intent, confirm: seen.append((intent, confirm)) or {'status': 'unresolved' if confirm else 'matches_expectation'})
+    identifier = '12345678-1234-5678-1234-567812345678'
+    assert main(['reconcile', '--intent', identifier]) == 0
+    assert main(['reconcile', '--intent', identifier, '--confirm']) == 2
+    assert seen == [(UUID(identifier), False), (UUID(identifier), True)]
+
+
+def test_reconcile_only_commits_after_independent_verification(monkeypatch):
+    from contextlib import contextmanager
+    from types import SimpleNamespace
+    from uuid import uuid4
+    from volrota_sync import cli, repository, runtime
+
+    calls = []
+    expected = {'source_key': 'vk:-1_2', 'content_hash': 'a' * 64}
+    mapping = SimpleNamespace(target_site='https://wp.example', status='wp_uncertain', wp_post_id=None)
+    source = SimpleNamespace(source='vk', owner_id=-1, post_id=2)
+    class Database:
+        @contextmanager
+        def run_lock(self):
+            yield SimpleNamespace(assert_held=lambda: None)
+        @contextmanager
+        def session(self):
+            yield SimpleNamespace(execute=lambda query: SimpleNamespace(one_or_none=lambda: (mapping, source)))
+    class Repository:
+        def __init__(self, db): pass
+        def get_expectation(self, intent): return expected
+        def record_wp_id(self, intent, wp_id): calls.append(('id', wp_id))
+        def complete_verified(self, intent, url, digest, verified, *, expected_expectation, require_uncertain):
+            assert expected_expectation == expected and require_uncertain is True
+            calls.append(('complete', verified['wp_post_id']))
+    class WP:
+        found = SimpleNamespace(status='match', wp_status='draft', wp_id=7)
+        def find_exact(self, key): return self.found
+        def verify_expected(self, wp_id, expectation):
+            calls.append(('verify', wp_id))
+            return {'verified': True, 'status': 'draft', 'content_hash': 'a' * 64,
+                    'wp_post_id': wp_id, 'wp_url': 'https://wp.example/draft'}
+    wp = WP()
+    @contextmanager
+    def session(settings): yield wp
+    monkeypatch.setattr(repository, 'Repository', Repository)
+    monkeypatch.setattr(runtime, '_wp_session', session)
+    settings = SimpleNamespace(vk_owner_id=-1, wp_base_url='https://wp.example')
+    intent = uuid4()
+    assert cli.reconcile(settings, Database(), intent)['status'] == 'candidate'
+    assert calls == [('verify', 7)]
+    calls.clear()
+    assert cli.reconcile(settings, Database(), intent, True)['status'] == 'unresolved'
+    assert calls == [('verify', 7)]
+    calls.clear()
+    mapping.wp_post_id = 7
+    assert cli.reconcile(settings, Database(), intent, True)['status'] == 'unresolved'
+    assert calls == [('verify', 7)]
+    calls.clear()
+    mapping.status = 'writing'
+    import pytest
+    with pytest.raises(ValueError):
+        cli.reconcile(settings, Database(), intent, True)
+    assert calls == []
+    mapping.status = 'wp_uncertain'
+    calls.clear()
+    mapping.wp_post_id = None
+    wp.found = SimpleNamespace(status='uncertain')
+    assert cli.reconcile(settings, Database(), intent, True)['status'] == 'unresolved'
+    assert calls == []
+
 def test_backfill_requires_explicit_dates():
     import pytest
     with pytest.raises(SystemExit): main(['backfill', '--dry-run'])

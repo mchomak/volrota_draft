@@ -144,3 +144,47 @@ def test_feed_observations_do_not_extract_media_or_cache_content():
     assert result.observations[0].published_at == datetime(2024, 1, 1, tzinfo=timezone.utc)
     assert not adapter.cache
     assert not adapter.photo_urls
+
+
+def test_guest_scan_finishes_before_opening_post_and_reading_media(monkeypatch):
+    from unittest.mock import Mock
+
+    opener = Mock()
+    monkeypatch.setattr('volrota_sync.adapters.vk.build_opener', opener)
+    page = Mock(url='https://vk.ru/volrota')
+    page.locator.return_value.first.is_visible.return_value = False
+    page.evaluate.side_effect = [[{'id': '-158520732_7'}], [{'id': '-158520732_7'}]]
+    callbacks = {}
+    page.on.side_effect = lambda event, handler: callbacks.update({event: handler})
+    item = {'owner_id': -158520732, 'id': 7, 'date': 1704067200,
+            'text': 'Headline\nBody', 'post_type': 'post', 'attachments': [
+                {'type': 'photo', 'photo': {'owner_id': -1, 'id': 11,
+                                           'sizes': [{'url': 'https://sun.userapi.com/p', 'width': 10, 'height': 10}]}},
+                {'type': 'video', 'video': {'owner_id': -1, 'id': 10,
+                                           'player': 'https://vk.com/video_ext.php?oid=-1&id=10'}}]}
+    response = Mock(url='https://api.vk.com/method/wall.getById?posts=-158520732_7', status=200)
+    response.request.method, response.request.frame = 'GET', page.main_frame
+    response.json.return_value = {'response': [item]}
+
+    def navigate(url, **kwargs):
+        page.url = url
+        if '/wall' in url:
+            assert page.evaluate.call_count == 2
+            callbacks['response'](response)
+        return None
+
+    page.goto.side_effect = navigate
+    adapter = VKAdapter(page=page, max_steps=2)
+    scanned = adapter.scan(datetime(2024, 1, 1, tzinfo=timezone.utc), datetime(2024, 1, 2, tzinfo=timezone.utc))
+    assert scanned.posts == ('vk:-158520732_7',)
+    assert not scanned.complete
+    assert not adapter.photo_urls
+    opener.assert_not_called()
+
+    extracted = adapter.extract(scanned.posts[0])
+    assert extracted.status == 'ready'
+    assert extracted.data['videos'][0]['embed_url'] == 'https://vk.com/video_ext.php?oid=-1&id=10&autoplay=0'
+    assert adapter.photo_urls[('vk:-158520732_7', -1, 11)] == ['https://sun.userapi.com/p']
+    assert [call.args[0] for call in page.goto.call_args_list] == [
+        'https://vk.ru/volrota', 'https://vk.ru/wall-158520732_7']
+    opener.assert_not_called()

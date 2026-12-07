@@ -371,15 +371,72 @@ class WordPressAdapter:
             raise ValueError('positive WordPress ID required')
         nonce = self._session()
         draft, fields, digest = self._prepare(payload, nonce)
+        return self._verify_expected(wp_id, {'source_key': payload['source_key'], 'draft': draft,
+                                             'fields': fields, 'content_hash': digest}, nonce)
+
+    def verify_expected(self, wp_id: int, expectation: dict):
+        """Compare a fresh remote read with a previously persisted exact expectation.
+
+        Photo verification remains unavailable until attachment provenance can be
+        proven; a bare WordPress attachment ID is insufficient evidence.
+        """
+        if not _positive_id(wp_id):
+            raise ValueError('positive WordPress ID required')
+        return self._verify_expected(wp_id, expectation, self._session())
+
+    def _verify_expected(self, wp_id, expectation, nonce):
+        try:
+            if set(expectation) != {'source_key', 'draft', 'fields', 'content_hash'}:
+                raise ValueError()
+            draft, fields, digest = expectation['draft'], expectation['fields'], expectation['content_hash']
+            if (set(draft) != {'title', 'content', 'date_gmt', 'status', 'categories', 'tags', 'featured_media'}
+                    or set(fields) != {'date', 'category', 'tags', 'photos', 'cover', 'videos'}
+                    or not isinstance(draft['title'], str) or not draft['title'].strip()
+                    or not isinstance(draft['content'], str)
+                    or _source_identity(draft['content'])[0] != _post_id(expectation['source_key'])
+                    or draft['status'] != 'draft' or not isinstance(digest, str)
+                    or not re.fullmatch(r'[0-9a-f]{64}', digest)):
+                raise ValueError()
+            if (fields['photos'] != [] or type(fields['cover']) is not int or fields['cover'] != 0
+                    or type(draft['featured_media']) is not int or draft['featured_media'] != 0):
+                raise WritesDisabled('verified VK-to-WordPress image mapping protocol required')
+            stamp = datetime.fromisoformat(fields['date'])
+            if (stamp.utcoffset() != timezone.utc.utcoffset(None) or stamp.microsecond
+                    or stamp.replace(tzinfo=None).isoformat() != draft['date_gmt']
+                    or not isinstance(fields['category'], str) or not fields['category'].strip()
+                    or not isinstance(fields['tags'], list) or not all(isinstance(t, str) and t.strip() for t in fields['tags'])
+                    or fields['tags'] != sorted(set(fields['tags'])) or '#ВолонтерскаяРота' not in fields['tags']
+                    or not isinstance(fields['videos'], list) or not all(isinstance(v, str) and re.fullmatch(r'-?[1-9][0-9]*_[1-9][0-9]*', v) for v in fields['videos'])
+                    or not isinstance(draft['categories'], list) or not all(_positive_id(x) for x in draft['categories'])
+                    or draft['categories'] != [self._term('categories', fields['category'], nonce)]
+                    or not isinstance(draft['tags'], list) or not all(_positive_id(x) for x in draft['tags'])
+                    or sorted(draft['tags']) != sorted(self._term('tags', t, nonce) for t in fields['tags'])):
+                raise ValueError()
+            from legacy.volrota_vk_to_wp_v6_4 import build_video_embed
+            videos = [build_video_embed({'owner_id': int(v.split('_')[0]), 'media_id': int(v.split('_')[1])})['embed_html_candidate']
+                      for v in fields['videos']]
+            parts = draft['content'].split('\n\n')
+            marker = f"<!-- volrota-vk-source:{_post_id(expectation['source_key'])} -->"
+            paragraphs = parts[len(videos):-1]
+            if (parts[:len(videos)] != videos or parts[-1] != marker
+                    or any(not re.fullmatch(r'<p>(?:[^<]|<br />\n)*</p>', part)
+                           or re.search(r'\[/?[A-Za-z_]', part) for part in paragraphs)):
+                raise ValueError()
+        except WritesDisabled:
+            raise
+        except (KeyError, TypeError, ValueError):
+            raise WordPressUnavailable('invalid persisted draft expectation') from None
         saved, _ = self._get(f'posts/{wp_id}', nonce, context='edit',
                              _fields='id,status,title.raw,content.raw,date_gmt,tags,categories,featured_media')
-        if (saved.get('id') != wp_id or saved.get('status') != 'draft'
+        if (not _positive_id(saved.get('id')) or saved.get('id') != wp_id or saved.get('status') != 'draft'
                 or saved.get('title', {}).get('raw') != draft['title']
                 or saved.get('content', {}).get('raw') != draft['content']
                 or saved.get('date_gmt') != draft['date_gmt']
-                or saved.get('categories') != draft['categories']
-                or saved.get('featured_media') != draft['featured_media']
-                or not isinstance(saved.get('tags'), list) or sorted(saved['tags']) != sorted(draft['tags'])):
+                or not isinstance(saved.get('categories'), list) or not all(_positive_id(x) for x in saved['categories'])
+                or saved['categories'] != draft['categories']
+                or type(saved.get('featured_media')) is not int or saved['featured_media'] != draft['featured_media']
+                or not isinstance(saved.get('tags'), list) or not all(_positive_id(x) for x in saved['tags'])
+                or sorted(saved['tags']) != sorted(draft['tags'])):
             raise WordPressUnavailable('saved WordPress draft differs from expected fields')
         return {**fields, 'verified': True, 'wp_post_id': wp_id, 'status': saved['status'],
                 'content_hash': digest, 'wp_url': f'{self.site}/wp-admin/post.php?post={wp_id}&action=edit'}

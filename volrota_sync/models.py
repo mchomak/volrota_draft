@@ -144,3 +144,17 @@ class ScanReconciliation(Base):
     result: Mapped[str] = mapped_column(String(40), nullable=False)
     wp_mapping_id: Mapped[int | None] = mapped_column(ForeignKey('wp_mappings.id', ondelete='RESTRICT'))
     reason: Mapped[str | None] = mapped_column(Text)
+
+
+class WriteStep(Base):
+    """Append-only observations of external operations for an intent."""
+    __tablename__ = 'write_steps'
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    wp_mapping_id: Mapped[int] = fk('wp_mappings.id')
+    stage: Mapped[str] = mapped_column(String(40), nullable=False)
+    result: Mapped[str] = mapped_column(String(40), nullable=False)
+    post_media_id: Mapped[int | None] = mapped_column(ForeignKey('post_media.id', ondelete='RESTRICT'))
+    sha256: Mapped[str | None] = mapped_column(String(64))
+    remote_id: Mapped[int | None] = mapped_column(BigInteger)
+    reason: Mapped[str | None] = mapped_column(Text)
+    created_at: Mapped[datetime] = timestamp()

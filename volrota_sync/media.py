@@ -4,6 +4,8 @@ from hashlib import sha256
 from io import BytesIO
 import os
 from pathlib import Path
+import re
+import stat
 import tempfile
 import warnings
 
@@ -100,3 +102,53 @@ def store_image(root, post_id, media_id, body, details):
         if temporary is not None:
             temporary.unlink(missing_ok=True)
     return destination.relative_to(root).as_posix()
+
+
+def remove_verified_image(root, post_id, media_id, relative_path, expected_sha256):
+    """Remove a matching file under an exclusively controlled media directory.
+
+    The caller must prevent *all* concurrent modification of the directory and
+    its files, and journal the result separately. A missing file is reported as
+    'missing', not as proof that an earlier deletion succeeded. This primitive
+    does not establish that a transfer was verified or that deletion is due.
+    """
+    if (type(post_id) is not int or type(media_id) is not int or min(post_id, media_id) <= 0
+            or relative_path != f'{post_id}/{media_id}'
+            or not isinstance(expected_sha256, str) or not re.fullmatch(r'[0-9a-f]{64}', expected_sha256)):
+        raise MediaError('invalid cleanup identity or checksum')
+    root = Path(root)
+    if root.is_symlink() or not root.is_dir():
+        raise MediaError('invalid media root')
+    root = root.resolve(strict=True)
+    directory = root / str(post_id)
+    if directory.is_symlink() or not directory.is_dir() or directory.resolve(strict=True).parent != root:
+        raise MediaError('invalid media directory')
+    path = directory / str(media_id)
+    try:
+        original = path.lstat()
+    except FileNotFoundError:
+        return 'missing'
+    if not stat.S_ISREG(original.st_mode) or original.st_nlink != 1:
+        raise MediaError('invalid media file')
+    flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_BINARY', 0)
+    try:
+        fd = os.open(path, flags)
+        with os.fdopen(fd, 'rb') as file:
+            opened = os.fstat(file.fileno())
+            if (opened.st_dev, opened.st_ino) != (original.st_dev, original.st_ino):
+                raise MediaError('media file changed')
+            digest = sha256()
+            for block in iter(lambda: file.read(1024 * 1024), b''):
+                digest.update(block)
+            after = os.fstat(file.fileno())
+        current = path.lstat()
+        identity = lambda value: (value.st_dev, value.st_ino, value.st_mode, value.st_nlink,
+                                  value.st_size, value.st_mtime_ns, value.st_ctime_ns)
+        if (identity(original) != identity(opened) or identity(opened) != identity(after)
+                or identity(after) != identity(current) or digest.hexdigest() != expected_sha256
+                or directory.is_symlink() or directory.resolve(strict=True).parent != root):
+            raise MediaError('media file changed or checksum mismatch')
+        path.unlink()
+    except FileNotFoundError:
+        raise MediaError('media file disappeared during cleanup') from None
+    return 'removed'

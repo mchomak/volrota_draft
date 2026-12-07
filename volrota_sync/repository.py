@@ -4,7 +4,7 @@ from copy import deepcopy
 import re
 from datetime import datetime, timezone
 from sqlalchemy import select
-from .models import SourcePost, WpMapping
+from .models import SourcePost, WpMapping, PostMedia, WriteStep
 
 class UnresolvedWrite(RuntimeError): pass
 
@@ -39,10 +39,56 @@ def _validate_hash(value):
     return value
 
 
+def _validate_exact_expectation(value, expected_hash, marker):
+    if not isinstance(value, dict) or set(value) != {'source_key', 'draft', 'fields', 'content_hash'}:
+        raise ValueError('complete exact draft expectation required')
+    if value['source_key'] != marker or value['content_hash'] != expected_hash:
+        raise ValueError('expectation identity or content hash mismatch')
+    fields = _validate_expectations(value['fields'])
+    draft = value['draft']
+    if (not isinstance(draft, dict) or set(draft) != {'title', 'content', 'date_gmt', 'status', 'categories', 'tags', 'featured_media'}
+            or not isinstance(draft['title'], str) or not draft['title'].strip()
+            or not isinstance(draft['content'], str) or not isinstance(draft['date_gmt'], str)
+            or draft['status'] != 'draft' or draft['featured_media'] != fields['cover']
+            or type(draft['featured_media']) is not int):
+        raise ValueError('invalid exact draft expectation')
+    for key in ('categories', 'tags'):
+        if not isinstance(draft[key], list) or not all(type(x) is int and x > 0 for x in draft[key]):
+            raise ValueError('invalid exact draft taxonomy')
+    return deepcopy(value)
+
+
+def _render_template(value, plan, ids):
+    """Resolve only explicit references; no other field can change during finalization."""
+    bindings = {item['post_media_id']: (item['sha256'], wp_id) for item, wp_id in zip(plan, ids)}
+    def render(node):
+        if isinstance(node, dict):
+            if set(node) == {'post_media_id', 'sha256'}:
+                match = bindings.get(node['post_media_id'])
+                if match is None or match[0] != node['sha256']:
+                    raise ValueError('unknown media template reference')
+                return match[1]
+            return {key: render(item) for key, item in node.items()}
+        if isinstance(node, list):
+            return [render(item) for item in node]
+        if isinstance(node, str):
+            def replace(match):
+                binding = bindings.get(int(match.group(1)))
+                if binding is None:
+                    raise ValueError('unknown media template reference')
+                return str(binding[1])
+            rendered = re.sub(r'\{\{media:([0-9]+)\}\}', replace, node)
+            if '{{media:' in rendered:
+                raise ValueError('invalid media template reference')
+            return rendered
+        return node
+    return render(value)
+
+
 class Repository:
     def __init__(self, db): self.db = db
 
-    def begin_write(self, source_post_id, target_site, remote_marker):
+    def begin_write(self, source_post_id, target_site, remote_marker, *, expectation=None, media=None):
         # A committed writing row is itself the recovery barrier after a crash.
         with self.db.session() as s:
             if s.scalar(select(WpMapping.id).where(WpMapping.status.in_(['writing', 'wp_uncertain'])).limit(1)) is not None:
@@ -52,12 +98,104 @@ class Repository:
             post = s.get(SourcePost, source_post_id)
             if post is None: raise ValueError('source post not found')
             expected_hash = _validate_hash(post.content_hash)
-            expected_fields = _validate_expectations((post.snapshot or {}).get('draft_expectations'))
+            if expectation is None and media is None:
+                expected_fields = _validate_expectations((post.snapshot or {}).get('draft_expectations'))
+                verification = {'expected_hash': expected_hash, 'expected_fields': expected_fields}
+            else:
+                if not isinstance(media, list):
+                    raise ValueError('ordered media plan required')
+                photos = list(s.scalars(select(PostMedia).where(PostMedia.source_post_id == source_post_id, PostMedia.kind == 'photo').order_by(PostMedia.position, PostMedia.id)))
+                planned = []
+                for photo in photos:
+                    if photo.download_status != 'downloaded' or photo.wp_attachment_id is not None:
+                        raise ValueError('media must be downloaded and unbound')
+                    planned.append({'post_media_id': photo.id, 'sha256': _validate_hash(photo.sha256)})
+                if media != planned:
+                    raise ValueError('media plan differs from source media')
+                template = deepcopy(expectation)
+                candidate = _render_template(template, planned, list(range(1, len(planned) + 1)))
+                exact = _validate_exact_expectation(candidate, expected_hash, remote_marker)
+                if exact['fields']['photos'] != list(range(1, len(planned) + 1)):
+                    raise ValueError('template photo order differs from media plan')
+                verification = {'expected_hash': expected_hash, 'expectation_version': 2,
+                                'media': planned, 'template': template}
+                if not planned:
+                    verification.update(expected_fields=exact['fields'], expectation=exact)
             intent = uuid4()
             s.add(WpMapping(source_post_id=source_post_id, target_site=target_site, status='writing', intent_id=intent, remote_marker=remote_marker,
-                            verification={'expected_hash': expected_hash, 'expected_fields': expected_fields}))
+                            verification=verification))
             post.status = 'writing'
         return intent
+
+    def get_expectation(self, intent_id):
+        """Return the immutable version-2 draft; older intents cannot be reconstructed safely."""
+        with self.db.session() as s:
+            mapping = s.scalar(select(WpMapping).where(WpMapping.intent_id == intent_id))
+            if mapping is None or mapping.status not in ('writing', 'wp_uncertain'):
+                raise UnresolvedWrite('intent not readable')
+            record = mapping.verification or {}
+            if record.get('expectation_version') != 2:
+                raise UnresolvedWrite('exact versioned expectation unavailable')
+            try:
+                return _validate_exact_expectation(record.get('expectation'), record.get('expected_hash'), mapping.remote_marker)
+            except (TypeError, ValueError):
+                raise UnresolvedWrite('exact versioned expectation invalid') from None
+
+    def freeze_expectation(self, intent_id, expectation):
+        """Freeze the exact draft once, after all planned media responses are durable."""
+        with self.db.session() as s:
+            mapping = s.scalar(select(WpMapping).where(WpMapping.intent_id == intent_id).with_for_update())
+            if mapping is None or mapping.status != 'writing':
+                raise UnresolvedWrite('intent not writable')
+            record = mapping.verification or {}
+            if record.get('expectation_version') != 2 or 'expectation' in record or mapping.wp_post_id is not None:
+                raise UnresolvedWrite('expectation cannot be replaced')
+            ids = []
+            for item in record.get('media', []):
+                photo = s.get(PostMedia, item['post_media_id'], with_for_update=True)
+                if (photo is None or photo.source_post_id != mapping.source_post_id or photo.kind != 'photo'
+                        or photo.sha256 != item['sha256'] or photo.download_status != 'downloaded'
+                        or type(photo.wp_attachment_id) is not int or photo.wp_attachment_id <= 0):
+                    raise UnresolvedWrite('media binding incomplete or changed')
+                ids.append(photo.wp_attachment_id)
+            exact = _validate_exact_expectation(_render_template(record['template'], record['media'], ids), record.get('expected_hash'), mapping.remote_marker)
+            if expectation != exact or ids != exact['fields']['photos']:
+                raise ValueError('draft differs from frozen template or media order')
+            mapping.verification = {**record, 'expected_fields': exact['fields'], 'expectation': exact}
+
+    def record_media_response(self, intent_id, post_media_id, sha256, wp_attachment_id):
+        """Atomically bind a response to the frozen source file; never replace a binding."""
+        if type(wp_attachment_id) is not int or wp_attachment_id <= 0:
+            raise ValueError('positive attachment ID required')
+        with self.db.session() as s:
+            mapping = s.scalar(select(WpMapping).where(WpMapping.intent_id == intent_id).with_for_update())
+            if mapping is None or mapping.status != 'writing':
+                raise UnresolvedWrite('intent not writable')
+            plan = (mapping.verification or {}).get('media')
+            if (mapping.verification or {}).get('expectation_version') != 2 or not isinstance(plan, list):
+                raise UnresolvedWrite('media plan unavailable')
+            item = {'post_media_id': post_media_id, 'sha256': sha256}
+            if item not in plan:
+                raise ValueError('media does not match frozen plan')
+            photo = s.get(PostMedia, post_media_id, with_for_update=True)
+            if (photo is None or photo.source_post_id != mapping.source_post_id or photo.kind != 'photo'
+                    or photo.sha256 != sha256 or photo.download_status != 'downloaded'):
+                raise ValueError('media identity or checksum changed')
+            if photo.wp_attachment_id is not None:
+                raise UnresolvedWrite('media response already recorded')
+            photo.wp_attachment_id = wp_attachment_id
+            s.add(WriteStep(wp_mapping_id=mapping.id, stage='media_upload', result='accepted',
+                            post_media_id=post_media_id, sha256=sha256, remote_id=wp_attachment_id))
+
+    def record_step(self, intent_id, stage, result, *, reason=None):
+        """Append a sanitized external-step result without changing intent state."""
+        if not all(isinstance(v, str) and v.strip() for v in (stage, result)):
+            raise ValueError('stage and result required')
+        with self.db.session() as s:
+            mapping = s.scalar(select(WpMapping).where(WpMapping.intent_id == intent_id).with_for_update())
+            if mapping is None or mapping.status not in ('writing', 'wp_uncertain'):
+                raise UnresolvedWrite('intent not writable')
+            s.add(WriteStep(wp_mapping_id=mapping.id, stage=stage, result=result, reason=reason))
 
     def record_wp_id(self, intent_id, wp_post_id):
         if wp_post_id <= 0: raise ValueError('invalid WP ID')
@@ -96,7 +234,7 @@ class Repository:
             mapping.verification = {'expected_hash': expected_hash, 'expected_fields': expected_fields,
                                     'operator_reason': operator_reason.strip()}
 
-    def complete_verified(self, intent_id, wp_url, verified_hash, verification):
+    def complete_verified(self, intent_id, wp_url, verified_hash, verification, *, expected_expectation=None, require_uncertain=False):
         # verification must come from an independent read of the saved draft.
         from datetime import datetime, timezone
         if not wp_url or not verified_hash or verification.get('verified') is not True or verification.get('wp_url') != wp_url or verification.get('status') != 'draft' or verification.get('content_hash') != verified_hash:
@@ -105,7 +243,18 @@ class Repository:
             mapping = s.scalar(select(WpMapping).where(WpMapping.intent_id == intent_id).with_for_update())
             if mapping is None or mapping.status not in ('writing', 'wp_uncertain'):
                 raise UnresolvedWrite('intent not writable')
-            expected_hash = (mapping.verification or {}).get('expected_hash')
+            stored = mapping.verification or {}
+            if stored.get('expectation_version') == 2:
+                raise UnresolvedWrite('source-to-draft provenance and commit fencing are not verified')
+            if require_uncertain and mapping.status != 'wp_uncertain':
+                raise UnresolvedWrite('reconciliation requires uncertain intent')
+            if expected_expectation is not None:
+                if stored.get('expectation_version') != 2 or stored.get('expectation') != expected_expectation:
+                    raise UnresolvedWrite('persisted exact expectation changed')
+                _validate_exact_expectation(stored['expectation'], stored.get('expected_hash'), mapping.remote_marker)
+            elif require_uncertain:
+                raise UnresolvedWrite('exact expectation required for reconciliation')
+            expected_hash = stored.get('expected_hash')
             _validate_hash(expected_hash)
             if verified_hash != expected_hash:
                 raise ValueError('persisted expected content hash must match verification')

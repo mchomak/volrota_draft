@@ -174,6 +174,61 @@ def test_verification_reads_independent_expected_saved_content():
     assert all(call[0] == 'GET' for call in site.calls)
 
 
+def test_verification_uses_persisted_exact_expectation_and_rejects_mismatch():
+    site = FixtureWP()
+    html = '<p>Original body</p>\n\n' + MARKER
+    draft = {'title': 'Original title', 'content': html, 'date_gmt': '2025-01-03T08:48:33',
+             'status': 'draft', 'categories': [3], 'tags': [2], 'featured_media': 0}
+    expected = {'source_key': KEY, 'draft': draft,
+                'fields': {'date': '2025-01-03T08:48:33+00:00', 'category': 'News',
+                           'tags': ['#ВолонтерскаяРота'], 'photos': [], 'cover': 0, 'videos': []},
+                'content_hash': 'a' * 64}
+    saved = row(81, 'draft', draft['title'], html)
+    saved.update(date_gmt=draft['date_gmt'], tags=[2], categories=[3], featured_media=0)
+    site.rows = [saved]
+    assert site.adapter().verify_expected(81, expected)['verified'] is True
+    saved['content']['raw'] = '<p>Edited body</p>\n\n' + MARKER
+    with pytest.raises(RuntimeError):
+        site.adapter().verify_expected(81, expected)
+    assert all(call[0] == 'GET' for call in site.calls)
+
+
+def test_persisted_expectation_cannot_claim_unverified_media_or_another_identity():
+    site = FixtureWP()
+    draft = {'title': 'Title', 'content': MARKER, 'date_gmt': '2025-01-03T08:48:33',
+             'status': 'draft', 'categories': [3], 'tags': [2], 'featured_media': 0}
+    expected = {'source_key': KEY, 'draft': draft,
+                'fields': {'date': '2025-01-03T08:48:33+00:00', 'category': 'News',
+                           'tags': ['#ВолонтерскаяРота'], 'photos': [], 'cover': 0, 'videos': []},
+                'content_hash': 'a' * 64}
+    saved = row(81, 'draft', 'Title', MARKER)
+    saved.update(date_gmt=draft['date_gmt'], tags=[2], categories=[3], featured_media=0)
+    site.rows = [saved]
+    for field, value in [('source_key', 'vk:-158520732_8'), ('videos', ['-2_9']),
+                         ('photos', [89])]:
+        altered = deepcopy(expected)
+        (altered if field == 'source_key' else altered['fields'])[field] = value
+        with pytest.raises(RuntimeError):
+            site.adapter().verify_expected(81, altered)
+
+
+@pytest.mark.parametrize('content', ['<img src="https://example.test/a.jpg">', '[gallery ids="89"]'])
+def test_persisted_expectation_rejects_unclaimed_photo_content(content):
+    site = FixtureWP()
+    html = content + '\n\n' + MARKER
+    expected = {'source_key': KEY,
+                'draft': {'title': 'Title', 'content': html, 'date_gmt': '2025-01-03T08:48:33',
+                          'status': 'draft', 'categories': [3], 'tags': [2], 'featured_media': 0},
+                'fields': {'date': '2025-01-03T08:48:33+00:00', 'category': 'News',
+                           'tags': ['#ВолонтерскаяРота'], 'photos': [], 'cover': 0, 'videos': []},
+                'content_hash': 'a' * 64}
+    saved = row(81, 'draft', 'Title', html)
+    saved.update(date_gmt='2025-01-03T08:48:33', tags=[2], categories=[3], featured_media=0)
+    site.rows = [saved]
+    with pytest.raises(RuntimeError):
+        site.adapter().verify_expected(81, expected)
+
+
 def test_inventory_with_inconsistent_total_is_uncertain():
     site = FixtureWP()
     site.rows = [row(3, 'draft', 'Other', 'Unrelated')]

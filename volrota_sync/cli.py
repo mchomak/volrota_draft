@@ -6,12 +6,69 @@ from dataclasses import asdict
 from datetime import date, datetime, time, timedelta, timezone
 from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
+from uuid import UUID
+
+
+def reconcile(settings, db, intent_id, confirm=False):
+    """Re-read one unresolved intent; only explicit confirmation commits a match."""
+    from sqlalchemy import select
+    from .models import SourcePost, WpMapping
+    from .repository import Repository
+    from .runtime import _wp_session
+
+    repository = Repository(db)
+    with db.run_lock() as lock:
+        if not lock:
+            raise RuntimeError('another run holds the lock')
+        lock.assert_held()
+        with db.session() as session:
+            row = session.execute(select(WpMapping, SourcePost).join(
+                SourcePost, WpMapping.source_post_id == SourcePost.id).where(
+                WpMapping.intent_id == intent_id)).one_or_none()
+            if row is None:
+                raise ValueError('intent not found')
+            mapping, source = row
+            source_key = f'vk:{source.owner_id}_{source.post_id}'
+            if (source.source != 'vk' or source.owner_id != settings.vk_owner_id
+                    or mapping.target_site.rstrip('/') != settings.wp_base_url.rstrip('/')
+                    or mapping.status not in ('writing', 'wp_uncertain')
+                    or (confirm and mapping.status != 'wp_uncertain')):
+                raise ValueError('intent is not eligible for reconciliation')
+            wp_id = mapping.wp_post_id
+            id_was_persisted = wp_id is not None
+        expectation = repository.get_expectation(intent_id)
+        if expectation.get('source_key') != source_key:
+            raise ValueError('intent source does not match expectation')
+        lock.assert_held()
+        with _wp_session(settings) as wp:
+            if wp_id is None:
+                found = wp.find_exact(source_key)
+                if found.status != 'match' or found.wp_status != 'draft':
+                    return {'status': 'unresolved'}
+                wp_id = found.wp_id
+            lock.assert_held()
+            verification = wp.verify_expected(wp_id, expectation)
+        lock.assert_held()
+        if (verification.get('verified') is not True or verification.get('status') != 'draft'
+                or verification.get('wp_post_id') != wp_id
+                or verification.get('content_hash') != expectation['content_hash']
+                or not verification.get('wp_url')):
+            raise ValueError('independent verification incomplete')
+        if confirm:
+            # The exact draft is not yet cryptographically bound to the frozen
+            # source snapshot, and lock ownership is not atomic with the commit.
+            return {'status': 'unresolved', 'reason': 'confirmation unavailable'}
+        return {'status': 'matches_expectation' if id_was_persisted else 'candidate', 'source_key': source_key,
+                'wp_post_id': wp_id, 'wp_url': verification['wp_url']}
 
 def parser():
     p = argparse.ArgumentParser(prog='volrota-sync')
     sub = p.add_subparsers(dest='command', required=True)
-    for name in ('migrate-db', 'status', 'scheduler', 'reconcile', 'auth-status'):
+    for name in ('migrate-db', 'status', 'scheduler', 'auth-status'):
         sub.add_parser(name)
+    reconciliation = sub.add_parser('reconcile')
+    reconciliation.add_argument('--intent', type=UUID)
+    reconciliation.add_argument('--confirm', action='store_true')
     extract = sub.add_parser('extract-one'); extract.add_argument('--post-url', required=True)
     setup = sub.add_parser('auth-setup'); setup.add_argument('service', choices=('vk', 'wordpress'))
     run = sub.add_parser('run-once'); run.add_argument('--dry-run', action='store_true'); run.add_argument('--limit', type=int)
@@ -25,7 +82,7 @@ def main(argv=None):
     except SystemExit as exc:
         if exc.code == 0: return 0
         raise
-    if args.command == 'reconcile':
+    if args.command == 'reconcile' and args.intent is None:
         print(f'{args.command}: unavailable; browser authorization and remote verification are not implemented', file=sys.stderr)
         return 2
     if args.command == 'run-once' and args.limit is not None and args.limit <= 0:
@@ -43,6 +100,10 @@ def main(argv=None):
         from .db import Database
         db = Database(settings.database_url)
         try:
+            if args.command == 'reconcile':
+                result = reconcile(settings, db, args.intent, args.confirm)
+                print(json.dumps(result, ensure_ascii=False), flush=True)
+                return 0 if result['status'] == 'matches_expectation' else 2
             if args.command in ('auth-status', 'auth-setup'):
                 from .browser import check_authorization
                 services = (args.service,) if args.command == 'auth-setup' else ('vk', 'wordpress')
