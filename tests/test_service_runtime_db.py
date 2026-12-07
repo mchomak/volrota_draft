@@ -732,3 +732,113 @@ def test_old_link_based_anchor_blocks_use_and_reconciliation(store):
     scan = ScanResult((observation.key,), True, '', observations=(observation,), reached_anchor=observation.key)
     with pytest.raises(ValueError, match='operator review'):
         store.commit_reconciliation(run_id, datetime(2026, 12, 1, tzinfo=timezone.utc), scan, {observation.key: ('uncertain', None)})
+
+
+def test_photo_review_persists_weak_candidate_evidence(store):
+    from volrota_sync.adapters.wordpress import DuplicateResult
+    from volrota_sync.runtime import WP_ABSENCE_UNCERTAIN
+    key = 'vk:-1_1'
+    store.discover([key])
+    original = {**data('full text'), 'photos': [{'type': 'photo', 'owner_id': -1, 'media_id': 3, 'order': 1}]}
+    store.save_post(key, ExtractResult('ready', original, ''))
+    result = DuplicateResult('weak_candidate', 47, 'only title similar', 'draft', 0.9, 0.4)
+    store.photo_review(key, result)
+    store.save_post(key, ExtractResult('ready', original, ''))
+    with store.db.session() as s:
+        post = s.scalar(select(SourcePost))
+        assert post.reason == WP_ABSENCE_UNCERTAIN
+        assert post.snapshot['_sync']['wordpress_duplicate_check'] == {
+            'status': 'weak_candidate', 'wp_id': 47, 'reason': 'only title similar',
+            'wp_status': 'draft', 'title_score': 0.9, 'body_score': 0.4, 'candidates': []}
+
+
+def test_text_queue_records_duplicate_evidence_and_removes_review_from_queue(store):
+    from volrota_sync.adapters.wordpress import DuplicateResult
+    key = 'vk:-1_1'
+    store.discover([key])
+    store.save_post(key, ExtractResult('ready', data('full text'), ''))
+    assert [row[0] for row in store.text_candidates(10)] == [key]
+    result = DuplicateResult('weak_candidate', 47, 'review text', 'draft', 0.9, 0.4)
+    store.text_review(key, result)
+    assert store.text_candidates(10) == []
+    with store.db.session() as s:
+        post = s.scalar(select(SourcePost))
+        evidence = post.snapshot['_sync']['wordpress_duplicate_check']
+        assert post.status == 'review'
+        assert (evidence['status'], evidence['wp_id'], evidence['body_score']) == ('weak_candidate', 47, 0.4)
+
+
+@pytest.mark.parametrize('photos, duplicate_status', [(False, 'weak_candidate'), (True, 'match')])
+def test_wp_review_and_evidence_survive_source_refresh(store, photos, duplicate_status):
+    from volrota_sync.adapters.wordpress import DuplicateResult
+    key = 'vk:-1_1'
+    original = {**data('full text'), 'photos': ([{'type': 'photo', 'owner_id': -1, 'media_id': 3, 'order': 1}] if photos else [])}
+    store.discover([key])
+    store.save_post(key, ExtractResult('ready', original, ''))
+    result = DuplicateResult(duplicate_status, 47, 'review evidence', 'draft', 0.9, 0.4)
+    (store.photo_review if photos else store.text_review)(key, result)
+    with store.db.session() as s:
+        reason = s.scalar(select(SourcePost)).reason
+    store.save_post(key, ExtractResult('ready', original, ''))
+    with store.db.session() as s:
+        post = s.scalar(select(SourcePost))
+        assert (post.status, post.reason) == ('review', reason)
+        assert post.snapshot['_sync']['wordpress_duplicate_check']['wp_id'] == 47
+
+
+@pytest.mark.parametrize('stop_status', ['retryable_error', 'auth_required'])
+def test_text_recheck_stop_retains_source_and_evidence_through_run_once(store, stop_status):
+    from volrota_sync.adapters.vk import ScanResult
+    from volrota_sync.runtime import RETRY_EXHAUSTED, run_once
+    key = 'vk:-1_1'
+    start = datetime(2023, 1, 1, tzinfo=timezone.utc)
+    end = datetime(2025, 1, 1, tzinfo=timezone.utc)
+    store.settings.browser_mode = 'headless'
+    store.settings.max_posts_per_run = 1
+    store.discover([key], start, end)
+    original = data('original content')
+    store.save_post(key, ExtractResult('ready', original, ''))
+    with store.db.session() as s:
+        post = s.scalar(select(SourcePost))
+        snapshot = dict(post.snapshot)
+        meta = dict(snapshot['_sync'])
+        meta['wordpress_duplicate_check'] = {'status': 'uncertain', 'wp_id': 47}
+        snapshot['_sync'] = meta
+        post.snapshot = snapshot
+    store.candidates = lambda keys, limit: []
+    store.pending_count = lambda keys: 0
+    class VK:
+        def scan(self, start, end): return ScanResult((), True, '')
+        def extract(self, key): return ExtractResult(stop_status, None, 'VK access stopped')
+    class WP:
+        def find(self, *args): pytest.fail('must stop before WordPress search')
+    for i in range(5 if stop_status == 'retryable_error' else 1):
+        if i:
+            with store.db.session() as s:
+                s.scalar(select(SourcePost)).next_retry_at = None
+        result = run_once(store.settings, store.db, VK(), wp=WP(), start=start, end=end)
+        assert result.status == ('incomplete' if stop_status == 'retryable_error' else 'auth_required')
+    with store.db.session() as s:
+        post = s.scalar(select(SourcePost))
+        assert post.status == 'review'
+        assert post.body_text == 'original content'
+        assert post.snapshot['_sync']['wordpress_duplicate_check']['wp_id'] == 47
+        if stop_status == 'retryable_error':
+            assert post.next_retry_at == RETRY_EXHAUSTED
+            assert post.snapshot['_sync']['read_failures'] == 5
+        else:
+            assert post.reason == 'VK access stopped'
+
+
+def test_done_auth_stop_preserves_transfer_result(store):
+    key = 'vk:-1_33'
+    store.discover([key])
+    store.save_post(key, ExtractResult('ready', data('original'), ''))
+    with store.db.session() as s:
+        post = s.scalar(select(SourcePost))
+        post.status, post.reason = 'done', 'original result'
+    store.save_post(key, ExtractResult('auth_required', None, 'VK session expired'))
+    with store.db.session() as s:
+        post = s.scalar(select(SourcePost))
+        assert (post.status, post.reason, post.body_text) == ('done', 'original result', 'original')
+        assert post.snapshot['_sync']['read_issue'] == 'VK session expired'

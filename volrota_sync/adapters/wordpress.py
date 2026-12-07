@@ -29,6 +29,10 @@ class DuplicateResult:
     status: str
     wp_id: int | None = None
     reason: str = ''
+    wp_status: str | None = None
+    title_score: float | None = None
+    body_score: float | None = None
+    candidates: tuple[dict, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -64,6 +68,58 @@ def _positive_id(value):
 
 def _normalized(text):
     return ' '.join(unicodedata.normalize('NFC', unescape(text)).split()).casefold()
+
+
+@dataclass(frozen=True)
+class FieldComparison:
+    status: str
+    title_score: float
+    body_score: float
+    reason: str
+
+
+def _comparison_text(text):
+    from legacy.volrota_bulk_v12 import normalized_body
+    return _normalized(normalized_body(text))
+
+
+def _similarity(left, right):
+    if not left or not right:
+        return 0.0
+    if len(left) < len(right):
+        left, right = right, left
+    previous = list(range(len(right) + 1))
+    for i, char in enumerate(left, 1):
+        current = [i]
+        for j, other in enumerate(right, 1):
+            current.append(min(current[-1] + 1, previous[j] + 1, previous[j - 1] + (char != other)))
+        previous = current
+    return 1 - previous[-1] / len(left)
+
+
+def compare_fields(title, body, remote_title, remote_body):
+    """Compare separately; 80 non-whitespace body characters is provisional evidence.
+
+    This conservative minimum is uncalibrated against editorial samples; it
+    never proves identity and must be validated before enabling writes.
+    """
+    title, body, remote_title, remote_body = map(_comparison_text, (title, body, remote_title, remote_body))
+    if max(map(len, (title, body, remote_title, remote_body))) > 4000:
+        return FieldComparison('uncertain', 0.0, 0.0, 'text too long for bounded comparison')
+    if len(title) * len(remote_title) + len(body) * len(remote_body) > 250_000:
+        return FieldComparison('uncertain', 0.0, 0.0, 'comparison budget exceeded')
+    ts, bs = _similarity(title, remote_title), _similarity(body, remote_body)
+    if min(len(body.replace(' ', '')), len(remote_body.replace(' ', ''))) < 80:
+        return FieldComparison('uncertain', ts, bs, 'body too short to compare reliably')
+    if re.findall(r'\d+', title) != re.findall(r'\d+', remote_title) and ts >= 0.8:
+        return FieldComparison('uncertain', ts, bs, 'title numbers conflict')
+    if bs >= 0.8 and re.findall(r'\d+', body) != re.findall(r'\d+', remote_body):
+        return FieldComparison('uncertain', ts, bs, 'body numbers conflict')
+    if ts >= 0.8 and bs >= 0.8:
+        return FieldComparison('candidate', ts, bs, 'title and body similarity require editorial review')
+    if ts >= 0.8 or bs >= 0.8:
+        return FieldComparison('weak_candidate', ts, bs, 'only one field is similar')
+    return FieldComparison('different', ts, bs, 'neither field is similar')
 
 
 class WordPressAdapter:
@@ -135,8 +191,7 @@ class WordPressAdapter:
             page += 1
 
     def _find(self, nonce, post_id, title, body_text):
-        from legacy.volrota_bulk_v12 import normalized_body
-        matches, candidates, seen = [], [], set()
+        matches, candidates, uncertain, seen = [], [], [], set()
         for status in _STATUSES:
             for row in self._collection('posts', nonce, status=status, context='edit',
                                         _fields='id,status,title.raw,content.raw'):
@@ -149,19 +204,42 @@ class WordPressAdapter:
                     raise WordPressUnavailable('WordPress content unavailable')
                 identity, _ = _source_identity(content)
                 if identity == post_id:
-                    matches.append(wp_id)
-                elif (_normalized(remote_title) == _normalized(title) or
-                      (body_text and _normalized(normalized_body(content)) == _normalized(body_text))):
-                    candidates.append(wp_id)
+                    matches.append(DuplicateResult('match', wp_id, 'exact source marker', status))
+                    continue
+                # Exact-only lookups deliberately omit comparison fields.
+                if not title and not body_text:
+                    continue
+                comparison = compare_fields(title, body_text, remote_title, content)
+                result = DuplicateResult(comparison.status, wp_id, comparison.reason, status,
+                                         comparison.title_score, comparison.body_score)
+                if identity is not None and comparison.status != 'different':
+                    uncertain.append(DuplicateResult('uncertain', wp_id, 'conflicting source marker', status,
+                                                     comparison.title_score, comparison.body_score))
+                elif comparison.status == 'uncertain':
+                    uncertain.append(result)
+                elif comparison.status in ('candidate', 'weak_candidate'):
+                    candidates.append(result)
         if len(matches) > 1:
             return DuplicateResult('uncertain', reason='source marker occurs on multiple posts')
         if matches:
-            return DuplicateResult('match', matches[0])
+            return matches[0]
+        candidate_details = tuple({'wp_id': item.wp_id, 'wp_status': item.wp_status,
+                                   'title_score': item.title_score, 'body_score': item.body_score,
+                                   'status': item.status, 'reason': item.reason} for item in candidates)
+        if uncertain:
+            if len(candidates) == 1:
+                candidate = candidates[0]
+                return DuplicateResult('uncertain', candidate.wp_id,
+                                       'candidate requires review; other posts are ambiguous: ' + candidate.reason,
+                                       candidate.wp_status, candidate.title_score, candidate.body_score, candidate_details)
+            if candidates:
+                return DuplicateResult('uncertain', reason='multiple possible duplicates and ambiguous posts', candidates=candidate_details)
+            return uncertain[0] if len(uncertain) == 1 else DuplicateResult('uncertain', reason='multiple ambiguous posts')
         if candidates:
-            return DuplicateResult('candidate', candidates[0] if len(candidates) == 1 else None,
-                                   'title or body match requires editorial review')
-        # Separate REST pages/statuses cannot form an atomic inventory. An
-        # editor may move or create a post between any two requests.
+            if len(candidates) == 1:
+                return candidates[0]
+            return DuplicateResult('uncertain', reason='multiple possible duplicates', candidates=candidate_details)
+        # REST pages cannot be read as an atomic inventory; absence is unproven.
         return DuplicateResult('uncertain', reason='atomic WordPress inventory unavailable')
 
     def find(self, source_key: str, title: str, body_text: str = '') -> DuplicateResult:

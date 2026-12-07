@@ -406,13 +406,20 @@ class RuntimeStore:
                 post.snapshot = {**snapshot, '_sync': meta, 'observed_change': data}
                 return
             if data is None:
+                if extraction.status in ('auth_required', 'access_restricted'):
+                    meta['read_issue'] = extraction.reason or 'VK access requires operator review'
+                    if post.status not in ('done', 'source_changed', 'duplicate_candidate'):
+                        post.status, post.reason = 'review', meta['read_issue']
+                    post.next_retry_at = None
+                    post.snapshot = {**snapshot, '_sync': meta}
+                    return
                 if extraction.status == 'retryable_error':
                     attempts = int(meta.get('read_failures', 0)) + 1
                     meta['read_failures'] = attempts
                     if attempts >= 5:
                         post.next_retry_at = RETRY_EXHAUSTED
                         meta['read_issue'] = 'read retry limit reached; operator review required'
-                        if post.content_hash is None:
+                        if post.status not in ('done', 'source_changed', 'duplicate_candidate'):
                             post.status, post.reason = 'review', meta['read_issue']
                     else:
                         delay = 60 * (2 ** (attempts - 1)) * random.uniform(0.8, 1.2)
@@ -463,6 +470,11 @@ class RuntimeStore:
                 meta['confirmed_extraction'] = True
             else:
                 meta.pop('confirmed_extraction', None)
+            wp_review = (post.status == 'review' and
+                         (meta.get('wordpress_duplicate_check') or {}).get('status') not in (None, 'absent'))
+            wp_reason = post.reason
+            if wp_review and changed:
+                meta['wordpress_duplicate_check_stale'] = True
             if extraction.status == 'ready' and data.get('photos'):
                 meta['ready_after_photos'] = True
                 previous_order = media_order(snapshot)
@@ -470,12 +482,18 @@ class RuntimeStore:
                 existing_photos = [row for row in existing if row.kind == 'photo']
                 verified = (post.status == 'ready' and len(existing_photos) == len(data['photos'])
                             and all(row.download_status == 'downloaded' for row in existing_photos))
-                if changed or not same_media or not (verified or post.reason == WP_ABSENCE_UNCERTAIN):
+                if wp_review:
+                    post.status, post.reason = 'review', wp_reason
+                elif changed or not same_media or not verified:
                     post.status, post.reason = 'review', PHOTOS_PENDING
                 post.snapshot = {**data, '_sync': meta}
             else:
                 meta.pop('ready_after_photos', None)
-                post.snapshot, post.status, post.reason = {**data, '_sync': meta}, extraction.status, extraction.reason or None
+                post.snapshot = {**data, '_sync': meta}
+                if wp_review:
+                    post.status, post.reason = 'review', wp_reason
+                else:
+                    post.status, post.reason = extraction.status, extraction.reason or None
             post.date_source = data.get('date_source')
             post.date_raw = data.get('published_at') or data.get('date_raw')
             observed = datetime.fromisoformat(data['published_at']) if data.get('published_at') else None
@@ -517,13 +535,58 @@ class RuntimeStore:
             ).order_by(SourcePost.source_published_at, SourcePost.post_id).limit(limit)).all()
             return [(f'vk:{owner}_{post_id}', stamp, title, body) for post_id, stamp, title, body in rows]
 
-    def photo_review(self, key, reason):
+    def text_candidates(self, limit):
+        has_photos = select(PostMedia.id).where(PostMedia.source_post_id == SourcePost.id,
+                                                PostMedia.kind == 'photo').exists()
+        with self.db.session() as s:
+            rows = s.execute(select(SourcePost.post_id, SourcePost.source_published_at,
+                                    SourcePost.title, SourcePost.body_text).where(
+                SourcePost.source == 'vk', SourcePost.owner_id == self.settings.vk_owner_id,
+                SourcePost.status == 'ready', SourcePost.source_published_at.is_not(None),
+                SourcePost.next_retry_at.is_(None), ~has_photos,
+            ).order_by(SourcePost.source_published_at, SourcePost.post_id).limit(limit)).all()
+            return [(f'vk:{self.settings.vk_owner_id}_{post_id}', stamp, title, body)
+                    for post_id, stamp, title, body in rows]
+
+    def source_review(self, key, reason):
+        post_id, = self._ids((key,))
+        with self.db.session() as s:
+            post = s.scalar(select(SourcePost).where(SourcePost.source == 'vk',
+                SourcePost.owner_id == self.settings.vk_owner_id, SourcePost.post_id == post_id).with_for_update())
+            if post and post.status == 'ready':
+                post.status, post.reason = 'review', reason
+
+    def text_review(self, key, result):
+        from dataclasses import asdict
+        post_id, = self._ids((key,))
+        with self.db.session() as s:
+            post = s.scalar(select(SourcePost).where(SourcePost.source == 'vk',
+                SourcePost.owner_id == self.settings.vk_owner_id, SourcePost.post_id == post_id).with_for_update())
+            if post and post.status == 'ready':
+                snapshot = dict(post.snapshot or {})
+                meta = dict(snapshot.get('_sync') or {})
+                meta['wordpress_duplicate_check'] = asdict(result)
+                snapshot['_sync'] = meta
+                post.snapshot = snapshot
+                if result.status != 'absent':
+                    post.status = 'review'
+                    post.reason = ('WordPress source marker matched; exact identity requires recheck'
+                                   if result.status == 'match' else WP_ABSENCE_UNCERTAIN)
+
+    def photo_review(self, key, result):
         post_id, = self._ids((key,))
         with self.db.session() as s:
             post = s.scalar(select(SourcePost).where(SourcePost.source == 'vk',
                 SourcePost.owner_id == self.settings.vk_owner_id, SourcePost.post_id == post_id).with_for_update())
             if post and post.status == 'review' and post.reason == PHOTOS_PENDING:
-                post.reason = reason
+                from dataclasses import asdict
+                snapshot = dict(post.snapshot or {})
+                meta = dict(snapshot.get('_sync') or {})
+                meta['wordpress_duplicate_check'] = asdict(result)
+                snapshot['_sync'] = meta
+                post.snapshot = snapshot
+                post.reason = ('WordPress source marker matched; exact identity requires recheck'
+                               if result.status == 'match' else WP_ABSENCE_UNCERTAIN)
 
     def download_photos(self, key, adapter, lock):
         """Persist expected bytes before writing, then verify the file before readiness."""
@@ -753,7 +816,7 @@ def _scan(store, vk, start, end, limit, dry_run, lock, wp_session=None):
                 if duplicate.status == 'auth_required':
                     return RunResult('auth_required', len(keys), duplicate.reason, new, **counters)
                 if duplicate.status != 'absent':
-                    store.photo_review(key, WP_ABSENCE_UNCERTAIN)
+                    store.photo_review(key, duplicate)
                     continue
                 try:
                     downloaded, photo_failures = store.download_photos(key, vk, lock)
@@ -762,6 +825,44 @@ def _scan(store, vk, start, end, limit, dry_run, lock, wp_session=None):
                 if downloaded and not photo_failures:
                     counters['review'] -= 1
                     counters['ready'] += 1
+    text_candidates = store.text_candidates(limit) if not dry_run and wp_session is not None else []
+    if text_candidates:
+        with wp_session() as wp:
+            for key, stamp, title, body in text_candidates:
+                lock.assert_held()
+                extraction = _extract_observation(store, vk, key, start, end, False, lock)
+                if extraction.status in ('auth_required', 'access_restricted'):
+                    lock.assert_held()
+                    store.save_post(key, extraction)
+                    return RunResult(extraction.status, len(keys), extraction.reason, new, **counters)
+                if extraction.status != 'ready' or not extraction.data:
+                    lock.assert_held()
+                    store.save_post(key, extraction)
+                    failed = True
+                    continue
+                data = extraction.data
+                try:
+                    unchanged_date = datetime.fromisoformat(data.get('published_at') or '') == stamp
+                except (TypeError, ValueError):
+                    unchanged_date = False
+                if data.get('photos') or not unchanged_date:
+                    lock.assert_held()
+                    store.save_post(key, extraction)
+                    store.source_review(key, 'text source changed; recheck required')
+                    failed = True
+                    continue
+                lock.assert_held()
+                store.save_post(key, extraction)
+                duplicate = wp.find(key, data.get('title') or '', data.get('text') or '')
+                lock.assert_held()
+                if duplicate.status == 'auth_required':
+                    return RunResult('auth_required', len(keys), duplicate.reason, new, **counters)
+                store.text_review(key, duplicate)
+                if duplicate.status != 'absent':
+                    counters['ready'] = max(0, counters['ready'] - 1)
+                    counters['review'] += 1
+    if failed:
+        return RunResult('incomplete', len(keys), 'text source recheck incomplete', new, **counters)
     status = 'review' if counters['review'] else ('processed' if new or candidates or photo_candidates else 'no_new_posts')
     return RunResult(status, len(keys), '', new, **counters)
 
@@ -825,9 +926,17 @@ def _scan_anchored(store, vk, settings, end, dry_run, trigger, lock, run_id, wp_
             result = wp.find_exact(observation.key)
             if result.status == 'auth_required':
                 return RunResult('auth_required', len(keys), result.reason, new)
+            reason = result.reason or 'WordPress match is unresolved'
+            if (any(getattr(result, field, None) is not None for field in ('wp_id', 'title_score', 'body_score')) or getattr(result, 'candidates', ())) and result.status != 'match':
+                reason = json.dumps({field: getattr(result, field, None) for field in
+                                     ('status', 'wp_id', 'wp_status', 'title_score', 'body_score', 'reason')},
+                                    ensure_ascii=False, sort_keys=True)
+            if getattr(result, 'candidates', ()) and result.status != 'match':
+                details = json.loads(reason)
+                details['candidates'] = result.candidates
+                reason = json.dumps(details, ensure_ascii=False, sort_keys=True)
             checks[observation.key] = (('match', result) if result.status == 'match' else
-                                       (result.status if result.status in ('absent', 'candidate') else 'uncertain', None,
-                                        result.reason or 'WordPress match is unresolved'))
+                                       (result.status if result.status in ('absent', 'candidate') else 'uncertain', None, reason))
     lock.assert_held()
     resolved = store.commit_reconciliation(run_id, end, scanned, checks)
     statuses = resolved.values() if resolved is not None else (value[0] for value in checks.values())

@@ -32,6 +32,7 @@ class Store:
     def pending_count(self, keys): return sum(self.pending[key] for key in keys)
     def exhausted_count(self): return 0
     def photo_candidates(self, limit): return []
+    def text_candidates(self, limit): return []
     def save_post(self, key, extraction):
         self.pending[key] = False
         self.events.append(('post', key, extraction))
@@ -292,3 +293,128 @@ def test_proven_anchor_scan_checks_posts_oldest_first_and_commits_once():
     run_once(cfg, DB(), Scanner(None), store=store, wp=wp, now=NOW)
     assert wp.calls == ['vk:-1_2', 'vk:-1_3']
     assert store.saved == {'vk:-1_1': ('match', 42), 'vk:-1_2': ('uncertain', None, 'WordPress match is unresolved'), 'vk:-1_3': ('uncertain', None, 'WordPress match is unresolved')}
+
+
+def test_weak_candidate_is_preserved_and_prevents_photo_download():
+    from volrota_sync.adapters.wordpress import DuplicateResult
+    key = 'vk:-158520732_1'
+    result = DuplicateResult('weak_candidate', 47, 'only title similar', 'draft', 0.9, 0.4)
+    class WP:
+        def find(self, *args): return result
+    class PhotoVK(VK):
+        def extract(self, key):
+            return SimpleNamespace(status='ready', data={'title': 'A', 'text': 'B', 'published_at': '2026-06-01T00:00:00+00:00', 'photos': [{'type': 'photo'}]}, reason='')
+    store = PhotoStore()
+    run = run_once(settings(), DB(), PhotoVK(ScanResult((key,), True, '')), store=store, wp=WP(), now=NOW)
+    assert run.status == 'review'
+    assert ('review', key, result) in store.events
+    assert not any(e[0] == 'download' for e in store.events)
+
+
+def test_anchored_reconciliation_keeps_candidate_evidence():
+    import json
+    from volrota_sync.adapters.vk import ScanObservation
+    from volrota_sync.adapters.wordpress import DuplicateResult
+    anchor = ScanObservation('vk:-1_1', 'https://vk.ru/wall-1_1', datetime(2026, 1, 1, tzinfo=timezone.utc))
+    next_post = ScanObservation('vk:-1_2', 'https://vk.ru/wall-1_2', datetime(2026, 1, 2, tzinfo=timezone.utc))
+    class AnchorStore(Store):
+        def anchor(self): return anchor
+        def record_observations(self, observations): pass
+        def verified_mapping_ids(self, keys): return {anchor.key: 42}
+        def commit_reconciliation(self, run_id, end, scan, checks): self.saved = checks
+    class WP:
+        def find_exact(self, key): return DuplicateResult('weak_candidate', 47, 'only title similar', 'draft', 0.9, 0.4)
+    class Scanner(VK):
+        def scan(self, start, end):
+            return ScanResult((anchor.key, next_post.key), True, '', observations=(anchor, next_post), reached_anchor=anchor.key)
+    cfg = settings(); cfg.initial_scan_anchor_url = anchor.url; cfg.vk_owner_id = -1; cfg.sync_timezone = 'UTC'
+    store = AnchorStore()
+    run_once(cfg, DB(), Scanner(None), store=store, wp=WP(), now=NOW)
+    status, _, reason = store.saved[next_post.key]
+    assert status == 'uncertain'
+    assert json.loads(reason) == {'status': 'weak_candidate', 'wp_id': 47, 'wp_status': 'draft', 'title_score': 0.9, 'body_score': 0.4, 'reason': 'only title similar'}
+
+
+def test_text_post_is_checked_and_uncertainty_is_saved():
+    from volrota_sync.adapters.wordpress import DuplicateResult
+    key = 'vk:-158520732_1'
+    result = DuplicateResult('weak_candidate', 47, 'review text', 'draft', 0.9, 0.4)
+    stamp = datetime(2026, 6, 1, tzinfo=timezone.utc)
+    class TextStore(Store):
+        def text_candidates(self, limit): return [(key, stamp, 'Title', 'Body')]
+        def text_review(self, key, result): self.events.append(('text_review', key, result))
+    class WP:
+        def find(self, key, title, body): return result
+    class TextVK(VK):
+        def extract(self, key): return SimpleNamespace(status='ready', data={'title': 'Title', 'text': 'Body', 'published_at': stamp.isoformat(), 'photos': []}, reason='')
+    store = TextStore()
+    outcome = run_once(settings(), DB(), TextVK(ScanResult((key,), True, '')), store=store, wp=WP(), now=NOW)
+    assert outcome.status == 'review'
+    assert ('text_review', key, result) in store.events
+
+
+def test_text_recheck_persists_failed_observation_and_continues_tail():
+    from volrota_sync.adapters.wordpress import DuplicateResult
+    stamp = datetime(2026, 6, 1, tzinfo=timezone.utc)
+    keys = ('vk:-158520732_1', 'vk:-158520732_2')
+    class TextStore(Store):
+        def text_candidates(self, limit): return [(key, stamp, 'Title', 'Body') for key in keys]
+        def text_review(self, key, result): self.events.append(('text_review', key, result))
+        def source_review(self, key, reason): self.events.append(('source_review', key, reason))
+    class WP:
+        def find(self, key, title, body): return DuplicateResult('uncertain', reason='review')
+    class TextVK(VK):
+        def __init__(self): super().__init__(ScanResult(keys, True, '')); self.calls = {}
+        def extract(self, key):
+            self.calls[key] = self.calls.get(key, 0) + 1
+            if key == keys[0] and self.calls[key] == 2:
+                return SimpleNamespace(status='retryable_error', data=None, reason='temporary failure')
+            return SimpleNamespace(status='ready', data={'title': 'Title', 'text': 'Body', 'published_at': stamp.isoformat(), 'photos': []}, reason='')
+    store = TextStore()
+    result = run_once(settings(), DB(), TextVK(), store=store, wp=WP(), now=NOW)
+    assert result.status == 'incomplete'
+    assert any(e[0] == 'post' and e[1] == keys[0] and e[2].status == 'retryable_error' for e in store.events)
+    assert any(e[0] == 'text_review' and e[1] == keys[1] for e in store.events)
+
+
+def test_text_recheck_records_new_photos_and_changed_date():
+    from volrota_sync.adapters.wordpress import DuplicateResult
+    stamp = datetime(2026, 6, 1, tzinfo=timezone.utc)
+    key = 'vk:-158520732_1'
+    for changed in ({'photos': [{'type': 'photo'}]}, {'published_at': '2026-06-02T00:00:00+00:00'}):
+        class TextStore(Store):
+            def text_candidates(self, limit): return [(key, stamp, 'Title', 'Body')]
+            def source_review(self, key, reason): self.events.append(('source_review', key, reason))
+        class WP:
+            def find(self, *args): raise AssertionError('must not reconcile changed observation')
+        class TextVK(VK):
+            def __init__(self): super().__init__(ScanResult((key,), True, '')); self.calls = 0
+            def extract(self, key):
+                self.calls += 1
+                payload = {'title': 'Title', 'text': 'Body', 'published_at': stamp.isoformat(), 'photos': []}
+                if self.calls == 2: payload.update(changed)
+                return SimpleNamespace(status='ready', data=payload, reason='')
+        store = TextStore()
+        result = run_once(settings(), DB(), TextVK(), store=store, wp=WP(), now=NOW)
+        assert result.status == 'incomplete'
+        assert any(e[0] == 'post' and all(e[2].data.get(k) == v for k, v in changed.items()) for e in store.events)
+        assert any(e[0] == 'source_review' for e in store.events)
+
+
+def test_text_recheck_records_auth_stop_before_return():
+    key = 'vk:-158520732_1'
+    stamp = datetime(2026, 6, 1, tzinfo=timezone.utc)
+    class TextStore(Store):
+        def text_candidates(self, limit): return [(key, stamp, 'Title', 'Body')]
+    class WP:
+        def find(self, *args): raise AssertionError('authentication stopped processing')
+    class TextVK(VK):
+        def __init__(self): super().__init__(ScanResult((key,), True, '')); self.calls = 0
+        def extract(self, key):
+            self.calls += 1
+            if self.calls == 2: return SimpleNamespace(status='auth_required', data=None, reason='VK session expired')
+            return SimpleNamespace(status='ready', data={'title': 'Title', 'text': 'Body', 'published_at': stamp.isoformat(), 'photos': []}, reason='')
+    store = TextStore()
+    result = run_once(settings(), DB(), TextVK(), store=store, wp=WP(), now=NOW)
+    assert result.status == 'auth_required'
+    assert any(e[0] == 'post' and e[2].status == 'auth_required' for e in store.events)

@@ -84,9 +84,9 @@ def test_draft_marker_is_an_exact_match_even_with_different_title():
 def test_title_only_and_unmarked_body_matches_require_review():
     site = FixtureWP()
     site.rows = [row(6, 'trash', 'News', '<p>Other text</p>')]
-    assert site.adapter().find(KEY, 'News', 'Body').status == 'candidate'
+    assert site.adapter().find(KEY, 'News', 'Body').status == 'uncertain'
     site.rows = [row(7, 'private', 'Other title', '<p>Body</p>')]
-    assert site.adapter().find(KEY, 'News', 'Body').status == 'candidate'
+    assert site.adapter().find(KEY, 'News', 'Body').status == 'uncertain'
 
 
 def test_detects_ambiguous_marker_and_incomplete_visibility():
@@ -258,3 +258,94 @@ def test_source_links_require_trusted_unambiguous_identity():
                     '<a href="https://vk.ru/wall-158520732_7">x</a><a href="https://vk.ru/wall-158520732_8">y</a>'):
         site.rows = [row(3, 'draft', 'Edited', content)]
         assert site.adapter().find(KEY, 'News').status != 'match'
+
+
+def test_similarity_thresholds_and_service_markup():
+    from volrota_sync.adapters.wordpress import compare_fields
+    title = 'a' * 100
+    body = 'b' * 100
+    at = compare_fields(title, body, title[:80] + 'c' * 20, '<iframe>ignore</iframe><p>' + body[:80] + 'd' * 20 + '</p>[gallery ids="1"]')
+    below = compare_fields(title, body, title[:79] + 'c' * 21, body)
+    assert at.status == 'candidate'
+    assert (at.title_score, at.body_score) == (0.8, 0.8)
+    assert below.status == 'weak_candidate'
+    assert below.title_score == 0.79
+
+
+def test_short_or_conflicting_text_cannot_establish_a_duplicate():
+    from volrota_sync.adapters.wordpress import compare_fields
+    assert compare_fields('News 2025', 'Short', 'News 2025', '<p>Short</p>').status == 'uncertain'
+    result = compare_fields('Annual report 2025', 'a' * 100, 'Annual report 2026', 'b' * 100)
+    assert result.status == 'uncertain'
+    assert result.body_score == 0.0
+
+
+def test_result_reports_status_scores_and_contradictory_marker():
+    site = FixtureWP()
+    body = 'Detailed account of the event. ' * 4
+    site.rows = [row(3, 'private', 'News', '<p>' + body + '</p>')]
+    result = site.adapter().find(KEY, 'News', body)
+    assert (result.status, result.wp_id, result.wp_status, result.title_score, result.body_score) == ('candidate', 3, 'private', 1.0, 1.0)
+    site.rows[0]['content']['raw'] += '<!-- volrota-vk-source:-158520732_8 -->'
+    assert site.adapter().find(KEY, 'News', body).status == 'uncertain'
+
+
+def test_changed_page_during_pagination_is_uncertain():
+    site = FixtureWP()
+    fetch = site.fetch
+    def inconsistent(url, **kwargs):
+        response = fetch(url, **kwargs)
+        query = parse_qs(urlsplit(url).query)
+        if urlsplit(url).path.endswith('/posts') and query.get('status') == ['draft']:
+            page = int(query['page'][0])
+            data = [row(i, 'draft', 'irrelevant', MARKER if i == 1 else 'irrelevant') for i in range(1, 101)] if page == 1 else [row(100, 'draft', 'duplicate', 'irrelevant')]
+            response.headers.update({'x-wp-total': '101', 'x-wp-totalpages': '2'})
+            response.json = lambda: data
+        return response
+    site.page.context.request.fetch = inconsistent
+    assert site.adapter().find(KEY, 'News', 'body').status == 'uncertain'
+
+
+def test_editor_insertion_between_checks_cannot_allow_creation():
+    site = FixtureWP()
+    adapter = site.adapter(True)
+    assert adapter.find(KEY, 'News', 'body').status == 'uncertain'
+    site.rows.append(row(42, 'publish', 'News', MARKER))
+    assert adapter.find(KEY, 'News', 'body').wp_id == 42
+    with pytest.raises(WritesDisabled):
+        adapter.create_draft(payload(), lambda _: pytest.fail('must not save'), intent_id=uuid4())
+    assert all(call[0] == 'GET' for call in site.calls)
+
+
+def test_conflicting_year_in_similar_body_is_uncertain():
+    from volrota_sync.adapters.wordpress import compare_fields
+    body = 'Detailed annual report for the community and its volunteers. ' * 2
+    result = compare_fields('Annual report', body + '2025', 'Annual report', body + '2026')
+    assert result.body_score >= 0.8
+    assert result.status == 'uncertain'
+
+
+def test_unrelated_short_post_does_not_hide_candidate_evidence():
+    site = FixtureWP()
+    body = 'Detailed account of the community and volunteers. ' * 3
+    site.rows = [row(3, 'draft', 'Unrelated', 'short'), row(4, 'publish', 'News', body)]
+    result = site.adapter().find(KEY, 'News', body)
+    assert result.status == 'uncertain'
+    assert (result.wp_id, result.wp_status, result.title_score, result.body_score) == (4, 'publish', 1.0, 1.0)
+    assert 'ambiguous' in result.reason
+
+
+def test_expensive_comparison_is_bounded_and_uncertain():
+    from volrota_sync.adapters.wordpress import compare_fields
+    result = compare_fields('News', 'a' * 4000, 'News', 'b' * 4000)
+    assert result.status == 'uncertain'
+    assert 'budget' in result.reason
+
+
+def test_multiple_candidates_keep_each_identity_and_scores():
+    site = FixtureWP()
+    body = 'Detailed account of the community and volunteers. ' * 3
+    site.rows = [row(3, 'draft', 'News', body), row(4, 'publish', 'News', body)]
+    result = site.adapter().find(KEY, 'News', body)
+    assert result.status == 'uncertain'
+    assert [(item['wp_id'], item['wp_status'], item['title_score'], item['body_score']) for item in result.candidates] == [(3, 'draft', 1.0, 1.0), (4, 'publish', 1.0, 1.0)]
