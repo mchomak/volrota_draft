@@ -5,8 +5,40 @@ from types import SimpleNamespace
 from volrota_sync.adapters.vk import ScanResult
 from volrota_sync.runtime import run_once
 from volrota_sync.scheduler import run_scheduler
+import pytest
 
 NOW = datetime(2026, 12, 1, tzinfo=timezone.utc)
+
+
+@pytest.mark.parametrize('observed_date', ['2026-01-02T00:00:00+00:00', None])
+def test_extraction_cannot_replace_proven_feed_date(observed_date):
+    from volrota_sync.adapters.vk import ExtractResult
+    from volrota_sync.runtime import RuntimeStore
+
+    stamp = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    post = SimpleNamespace(id=1, status='discovered', snapshot={}, content_hash=None,
+                           source_published_at=stamp, date_source='vk_wall_timestamp',
+                           reason=None, next_retry_at=None)
+
+    class PostDB:
+        @contextmanager
+        def session(self):
+            yield self
+        def scalar(self, query):
+            return post
+        def scalars(self, query):
+            return SimpleNamespace(all=lambda: [])
+        def add(self, value):
+            pass
+
+    store = RuntimeStore(PostDB(), SimpleNamespace(vk_owner_id=-1))
+    data = {'title': 'Title', 'text': 'Body', 'published_at': observed_date,
+            'date_source': 'vk_wall_timestamp', 'hashtags': [], 'photos': [], 'videos': []}
+    store.save_post('vk:-1_1', ExtractResult('ready', data, ''))
+    assert post.source_published_at == stamp
+    assert post.date_source == 'vk_wall_timestamp'
+    assert post.status == 'review'
+    assert post.reason
 
 class DB:
     def __init__(self, locked=False): self.locked = locked

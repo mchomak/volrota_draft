@@ -146,6 +146,28 @@ def test_feed_observations_do_not_extract_media_or_cache_content():
     assert not adapter.photo_urls
 
 
+def test_complete_api_inventory_does_not_stop_feed_scrolling():
+    from unittest.mock import Mock
+    page = Mock(url='https://vk.ru/volrota')
+    page.locator.return_value.first.is_visible.return_value = False
+    page.evaluate.return_value = [{'id': '-158520732_7'}]
+    api = Mock(url='https://api.vk.com/method/wall.get?owner_id=-158520732&offset=0', status=200)
+    api.request.method, api.request.frame = 'GET', page.main_frame
+    api.json.return_value = {'response': {'count': 1, 'items': [
+        {'owner_id': -158520732, 'id': 7, 'date': 1704067200}]}}
+    callbacks = {}
+    page.on.side_effect = lambda event, handler: callbacks.update({event: handler})
+    page.goto.side_effect = lambda *a, **k: callbacks['response'](api)
+
+    result = VKAdapter(page=page, max_steps=2).scan(
+        datetime(2024, 1, 1, tzinfo=timezone.utc), datetime(2024, 1, 2, tzinfo=timezone.utc))
+
+    assert not result.complete
+    assert result.posts == ('vk:-158520732_7',)
+    page.mouse.wheel.assert_called_once_with(0, 820)
+    assert page.evaluate.call_count == 2
+
+
 def test_guest_scan_finishes_before_opening_post_and_reading_media(monkeypatch):
     from unittest.mock import Mock
 
@@ -188,3 +210,30 @@ def test_guest_scan_finishes_before_opening_post_and_reading_media(monkeypatch):
     assert [call.args[0] for call in page.goto.call_args_list] == [
         'https://vk.ru/volrota', 'https://vk.ru/wall-158520732_7']
     opener.assert_not_called()
+
+
+def test_discovery_waits_for_delayed_feed_cards_up_to_thirty_seconds():
+    from unittest.mock import Mock
+    page = Mock(url='https://vk.ru/volrota')
+    page.locator.return_value.first.is_visible.return_value = False
+    page.evaluate.side_effect = [[]] * 8 + [[{'id': '-158520732_7'}]] * 30
+
+    result = VKAdapter(page=page, max_steps=40).scan(
+        datetime(2024, 1, 1, tzinfo=timezone.utc), datetime(2024, 1, 2, tzinfo=timezone.utc))
+
+    assert result.posts == ('vk:-158520732_7',)
+    assert not result.complete
+    assert sum(call.args[0] for call in page.wait_for_timeout.call_args_list) >= 30000
+
+
+def test_empty_feed_waits_at_least_thirty_seconds_before_stopping():
+    from unittest.mock import Mock
+    page = Mock(url='https://vk.ru/volrota')
+    page.locator.return_value.first.is_visible.return_value = False
+    page.evaluate.return_value = []
+
+    result = VKAdapter(page=page, max_steps=40).scan(
+        datetime(2024, 1, 1, tzinfo=timezone.utc), datetime(2024, 1, 2, tzinfo=timezone.utc))
+
+    assert not result.complete
+    assert sum(call.args[0] for call in page.wait_for_timeout.call_args_list) >= 30000

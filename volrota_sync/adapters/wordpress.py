@@ -10,6 +10,7 @@ from urllib.parse import parse_qs, urlencode, urlsplit
 _STATUSES = ('draft', 'publish', 'pending', 'future', 'private', 'trash')
 _CAPS = ('edit_posts', 'edit_others_posts', 'read_private_posts', 'edit_published_posts')
 _MARKER = re.compile(r'<!--\s*volrota-vk-source:(-[1-9][0-9]*_[1-9][0-9]*)\s*-->')
+_MARKER_START = re.compile(r'<!--\s*volrota-vk-source\s*:', re.IGNORECASE)
 
 
 class WordPressUnavailable(RuntimeError):
@@ -51,8 +52,8 @@ def _source_identity(content):
     # Only the established explicit marker proves that a VK link is the
     # source. A normal hyperlink, even if labelled "source", may be quoted.
     markers = _MARKER.findall(content)
-    if len(markers) > 1:
-        raise ValueError('multiple source markers')
+    if len(markers) > 1 or len(_MARKER_START.findall(content)) != len(markers):
+        raise ValueError('multiple or malformed source markers')
     return (markers[0], 'source_marker') if markers else (None, None)
 
 

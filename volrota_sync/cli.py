@@ -9,6 +9,10 @@ from zoneinfo import ZoneInfo
 from uuid import UUID
 
 
+class LockBusyError(RuntimeError):
+    pass
+
+
 def reconcile(settings, db, intent_id, confirm=False):
     """Re-read one unresolved intent; only explicit confirmation commits a match."""
     from sqlalchemy import select
@@ -19,7 +23,7 @@ def reconcile(settings, db, intent_id, confirm=False):
     repository = Repository(db)
     with db.run_lock() as lock:
         if not lock:
-            raise RuntimeError('another run holds the lock')
+            raise LockBusyError('another run holds the lock')
         lock.assert_held()
         with db.session() as session:
             row = session.execute(select(WpMapping, SourcePost).join(
@@ -89,6 +93,7 @@ def main(argv=None):
         print('limit must be positive', file=sys.stderr); return 2
     if args.command in ('backfill', 'migrate-legacy') and args.start > args.end:
         print('invalid date range', file=sys.stderr); return 2
+    lock_lost_type = ()
     try:
         from .config import Settings
         settings = Settings.from_env()
@@ -97,11 +102,14 @@ def main(argv=None):
             from alembic.config import Config
             command.upgrade(Config('alembic.ini'), 'head')
             return 0
-        from .db import Database
+        from .db import Database, LockLostError
+        lock_lost_type = LockLostError
         db = Database(settings.database_url)
         try:
             if args.command == 'reconcile':
                 result = reconcile(settings, db, args.intent, args.confirm)
+                if result['status'] == 'unresolved' and not result.get('reason'):
+                    result = {**result, 'reason': 'WordPress write remains unverified; operator review required'}
                 print(json.dumps(result, ensure_ascii=False), flush=True)
                 return 0 if result['status'] == 'matches_expectation' else 2
             if args.command in ('auth-status', 'auth-setup'):
@@ -165,6 +173,13 @@ def main(argv=None):
             return 0 if result.status in ('no_new_posts', 'review', 'processed') else 2
         finally:
             db.engine.dispose()
-    except Exception:
-        print('operation failed; check configuration, database and access', file=sys.stderr)
+    except Exception as exc:
+        if isinstance(exc, lock_lost_type):
+            message = 'run lock lost or could not be verified; operation stopped'
+        elif isinstance(exc, LockBusyError) or (args.command == 'extract-one' and type(exc) is RuntimeError
+                                                and str(exc) == 'another run holds the lock'):
+            message = 'another run holds the lock; operation stopped'
+        else:
+            message = 'operation failed; check configuration, database and access'
+        print(message, file=sys.stderr)
         return 2

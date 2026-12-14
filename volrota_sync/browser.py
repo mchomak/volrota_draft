@@ -65,19 +65,38 @@ def check_authorization(settings, service, *, setup=False):
         response = page.goto(url, wait_until='domcontentloaded')
         if response and response.status >= 400:
             return 'access_restricted'
+        if service == 'vk':
+            from legacy.volrota_bulk_v12 import SCAN_JS
+            deadline = monotonic() + (settings.browser_timeout_seconds if setup else min(30, settings.browser_timeout_seconds))
+            while True:
+                status = vk_access(page)
+                if status != 'ok':
+                    if not setup or monotonic() >= deadline:
+                        return status
+                elif urlsplit(page.url).path.rstrip('/') != urlsplit(url).path.rstrip('/'):
+                    return 'access_restricted'
+                else:
+                    try:
+                        rows = page.evaluate(SCAN_JS, str(settings.vk_owner_id))
+                    except Exception:
+                        return 'access_restricted'
+                    if isinstance(rows, list) and any(
+                        isinstance(row, dict) and isinstance(row.get('id'), str)
+                        and re.fullmatch(re.escape(str(settings.vk_owner_id)) + r'_\d+', row['id'])
+                        for row in rows
+                    ):
+                        return 'ok'
+                    if monotonic() >= deadline:
+                        return 'access_restricted'
+                page.wait_for_timeout(500)
         deadline = monotonic() + settings.browser_timeout_seconds
         while True:
-            if service == 'vk':
-                status = vk_access(page)
-                if status == 'ok' and not page.locator(VK_PROFILE).first.is_visible():
-                    status = 'auth_required'
-            else:
-                u, target = urlsplit(page.url), urlsplit(url)
-                confirmed = (u.scheme == target.scheme and u.netloc == target.netloc
-                             and u.path.startswith(target.path.rsplit('/', 1)[0] + '/')
-                             and page.locator('#wpadminbar').is_visible()
-                             and not page.locator(CHALLENGE).first.is_visible())
-                status = 'ok' if confirmed else 'auth_required'
+            u, target = urlsplit(page.url), urlsplit(url)
+            confirmed = (u.scheme == target.scheme and u.netloc == target.netloc
+                         and u.path.startswith(target.path.rsplit('/', 1)[0] + '/')
+                         and page.locator('#wpadminbar').is_visible()
+                         and not page.locator(CHALLENGE).first.is_visible())
+            status = 'ok' if confirmed else 'auth_required'
             if status == 'ok' or not setup or monotonic() >= deadline:
                 return status
             page.wait_for_timeout(500)

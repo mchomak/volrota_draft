@@ -27,6 +27,102 @@ def data(text):
     return {'title': 'Title', 'text': text, 'published_at': '2024-01-01T00:00:00+00:00', 'hashtags': [], 'photos': [], 'videos': []}
 
 
+def test_anchored_queue_prepares_absent_posts_in_order_across_runs(store):
+    from volrota_sync.adapters.vk import ScanObservation, ScanResult
+    from volrota_sync.adapters.wordpress import DuplicateResult
+    from volrota_sync.runtime import run_once
+
+    stamps = [datetime(2024, 1, day, tzinfo=timezone.utc) for day in (1, 2, 3)]
+    observations = tuple(ScanObservation(f'vk:-1_{n}', f'https://vk.ru/wall-1_{n}', stamp)
+                         for n, stamp in enumerate(stamps, 1))
+    store.settings.initial_scan_anchor_url = observations[0].url
+    store.settings.initial_scan_from = stamps[0]
+    store.settings.sync_timezone = 'UTC'
+    store.settings.browser_mode = 'headless'
+    store.settings.max_posts_per_run = 1
+    store.settings.wp_base_url = 'https://example.org'
+    store.initialize_anchor(observations[0])
+    calls = []
+
+    class VK:
+        def scan(self, start, end):
+            return ScanResult(tuple(o.key for o in observations), True, '', observations=observations,
+                              reached_anchor=observations[0].key)
+        def extract(self, key):
+            calls.append(key)
+            stamp = observations[int(key.rsplit('_', 1)[1]) - 1].published_at
+            return ExtractResult('ready', {**data(key), 'published_at': stamp.isoformat(),
+                                          'date_source': 'vk_wall_timestamp'}, '', True)
+
+    class WP:
+        def find_exact(self, key): return DuplicateResult('absent')
+        def find(self, key, title, body): return DuplicateResult('absent')
+
+    end = datetime(2024, 2, 1, tzinfo=timezone.utc)
+    for expected in range(1, 4):
+        run_once(store.settings, store.db, VK(), wp=WP(), now=end)
+        assert calls == [o.key for o in observations[:expected]]
+        assert store.anchor().key == observations[0].key
+    with store.db.session() as s:
+        posts = s.scalars(select(SourcePost).order_by(SourcePost.post_id)).all()
+        assert [p.status for p in posts] == ['ready'] * 3
+        assert all(p.snapshot['_sync']['wordpress_duplicate_check']['status'] == 'absent' for p in posts)
+
+
+@pytest.mark.parametrize('duplicate_status', ['candidate', 'auth_required'])
+def test_anchored_queue_recovers_interrupted_ready_post_and_blocks_unverified_duplicate(store, duplicate_status):
+    from volrota_sync.adapters.vk import ScanObservation, ScanResult
+    from volrota_sync.adapters.wordpress import DuplicateResult
+    from volrota_sync.runtime import run_once
+
+    stamp = datetime(2024, 1, 1, tzinfo=timezone.utc)
+    observation = ScanObservation('vk:-1_1', 'https://vk.ru/wall-1_1', stamp)
+    store.settings.initial_scan_anchor_url = observation.url
+    store.settings.initial_scan_from = stamp
+    store.settings.sync_timezone = 'UTC'
+    store.settings.browser_mode = 'headless'
+    store.settings.max_posts_per_run = 1
+    store.settings.wp_base_url = 'https://example.org'
+    store.initialize_anchor(observation)
+    payload = {**data('body'), 'date_source': 'vk_wall_timestamp'}
+    store.save_post(observation.key, ExtractResult('ready', payload, ''))
+
+    class VK:
+        def scan(self, start, end):
+            return ScanResult((observation.key,), True, '', observations=(observation,),
+                              reached_anchor=observation.key)
+        def extract(self, key):
+            return ExtractResult('ready', payload, '')
+
+    class WP:
+        def find_exact(self, key): return DuplicateResult('absent')
+        def find(self, key, title, body): return DuplicateResult(duplicate_status, reason='unverified')
+
+    result = run_once(store.settings, store.db, VK(), wp=WP(), now=datetime(2024, 2, 1, tzinfo=timezone.utc))
+    assert result.status == ('auth_required' if duplicate_status == 'auth_required' else 'review')
+    with store.db.session() as s:
+        post = s.scalar(select(SourcePost))
+        assert post.status == 'review'
+        assert post.snapshot['_sync']['wordpress_duplicate_check']['status'] == duplicate_status
+
+
+@pytest.mark.parametrize('observed_date', ['2024-01-02T00:00:00+00:00', None])
+def test_extraction_preserves_proven_feed_timestamp(store, observed_date):
+    from volrota_sync.adapters.vk import ScanObservation
+
+    key = 'vk:-1_1'
+    stamp = datetime(2024, 1, 1, tzinfo=timezone.utc)
+    store.discover([key])
+    store.record_observations([ScanObservation(key, 'https://vk.ru/wall-1_1', stamp)])
+    store.save_post(key, ExtractResult('ready', {**data('body'), 'published_at': observed_date}, ''))
+    with store.db.session() as s:
+        post = s.scalar(select(SourcePost))
+        assert post.source_published_at == stamp
+        assert post.date_source == 'vk_wall_timestamp'
+        assert post.status == 'review'
+        assert post.reason
+
+
 @pytest.mark.parametrize('repeat_discovery', [False, True])
 def test_regular_photo_queue_resumes_in_date_and_numeric_id_order(store, tmp_path, repeat_discovery):
     from volrota_sync import media

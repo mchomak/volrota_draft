@@ -172,3 +172,61 @@ def test_extract_one_cli_uses_locked_runtime(monkeypatch, capsys):
     assert main(['extract-one', '--post-url', 'https://vk.ru/wall-1_1']) == 0
     assert seen == ['https://vk.ru/wall-1_1']
     assert 'vk:-1_1' in capsys.readouterr().out
+
+
+def test_cli_reports_lost_lock_without_exception_details(monkeypatch, capsys):
+    from types import SimpleNamespace
+    from volrota_sync import config, db, runtime
+    monkeypatch.setattr(config.Settings, 'from_env', lambda: SimpleNamespace(database_url='unused'))
+    class Database:
+        def __init__(self, url): self.engine = SimpleNamespace(dispose=lambda: None)
+    monkeypatch.setattr(db, 'Database', Database)
+    def run(*args, **kwargs):
+        raise db.LockLostError('SECRET connection details')
+    monkeypatch.setattr(runtime, 'run_once', run)
+    assert main(['run-once']) == 2
+    output = capsys.readouterr().err
+    assert 'lock' in output.lower() and 'lost' in output.lower()
+    assert 'SECRET' not in output
+
+
+def test_reconcile_reports_unresolved_reason(monkeypatch, capsys):
+    from types import SimpleNamespace
+    from volrota_sync import cli, config, db
+    monkeypatch.setattr(config.Settings, 'from_env', lambda: SimpleNamespace(database_url='unused'))
+    class Database:
+        def __init__(self, url): self.engine = SimpleNamespace(dispose=lambda: None)
+    monkeypatch.setattr(db, 'Database', Database)
+    monkeypatch.setattr(cli, 'reconcile', lambda *args: {'status': 'unresolved'})
+    assert main(['reconcile', '--intent', '12345678-1234-5678-1234-567812345678']) == 2
+    import json
+    result = json.loads(capsys.readouterr().out)
+    assert 'reason' in result and result['reason']
+
+
+def test_configuration_exception_does_not_expose_details(monkeypatch, capsys):
+    from volrota_sync import config
+    def fail():
+        raise ValueError('SECRET configuration')
+    monkeypatch.setattr(config.Settings, 'from_env', fail)
+    assert main(['run-once']) == 2
+    output = capsys.readouterr().err
+    assert 'configuration' in output.lower()
+    assert 'SECRET' not in output
+
+
+def test_run_reports_operational_stop_reasons(monkeypatch, capsys):
+    import json
+    from types import SimpleNamespace
+    from volrota_sync import config, db, runtime
+    monkeypatch.setattr(config.Settings, 'from_env', lambda: SimpleNamespace(database_url='unused'))
+    class Database:
+        def __init__(self, url): self.engine = SimpleNamespace(dispose=lambda: None)
+    monkeypatch.setattr(db, 'Database', Database)
+    for status, reason in [('skipped_locked', 'another run holds the lock'),
+                           ('incomplete', 'VK feed completeness cannot be proven'),
+                           ('auth_required', 'VK authorization requires operator')]:
+        monkeypatch.setattr(runtime, 'run_once', lambda *args, **kwargs: runtime.RunResult(status, reason=reason))
+        assert main(['run-once']) == 2
+        result = json.loads(capsys.readouterr().out)
+        assert (result['status'], result['reason']) == (status, reason)

@@ -6,6 +6,8 @@ __pycache__/
 *.py[cod]
 .pytest_cache/
 data/cache/
+/data/test-runs/
+/.playwright-mcp/
 .autopilot/dashboard.html
 .autopilot/sync.py
 .autopilot/**/dashboard.html

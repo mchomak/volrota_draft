@@ -404,3 +404,13 @@ def test_multiple_candidates_keep_each_identity_and_scores():
     result = site.adapter().find(KEY, 'News', body)
     assert result.status == 'uncertain'
     assert [(item['wp_id'], item['wp_status'], item['title_score'], item['body_score']) for item in result.candidates] == [(3, 'draft', 1.0, 1.0), (4, 'publish', 1.0, 1.0)]
+
+@pytest.mark.parametrize('bad_marker', [
+    '<!-- volrota-vk-source:-158520732_0 -->',
+    '<!-- volrota-vk-source:-158520732_8',
+    '<!-- volrota-vk-source : -158520732_8 -->',
+])
+def test_malformed_additional_source_marker_requires_review(bad_marker):
+    site = FixtureWP()
+    site.rows = [row(3, 'draft', 'Edited', MARKER + bad_marker)]
+    assert site.adapter().find(KEY, 'News').status == 'uncertain'

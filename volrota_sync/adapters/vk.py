@@ -351,7 +351,8 @@ class VKAdapter:
             if response is not None and isinstance(response.status, int) and response.status >= 400:
                 stop = 'access_restricted' if response.status in (401, 403, 429) else 'error'
                 return ScanResult((), False, 'VK access denied or unavailable', stop)
-            idle = 0
+            # The first observation has no preceding wait to count as idle.
+            idle = -1
             for step in range(self.max_steps):
                 if vk_access(self.page) != 'ok':
                     return result(found(), False, 'VK authorization or challenge requires operator', 'auth_required')
@@ -365,10 +366,8 @@ class VKAdapter:
                     raise ValueError('unexpected VK response')
                 for row in rows:
                     visible.add(normalize_post_url('https://vk.ru/wall' + row['id'], self.owner))
-                if inventory.complete(visible):
-                    return result(found(), False, 'VK wall inventory completeness is not verified')
                 idle = idle + 1 if previous == len(visible) else 0
-                if idle >= 4 or step + 1 == self.max_steps:
+                if idle * 1400 >= 30000 or step + 1 == self.max_steps:
                     break
                 self.page.mouse.wheel(0, 820)
                 self.page.wait_for_timeout(1400)

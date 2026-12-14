@@ -393,6 +393,19 @@ class RuntimeStore:
             data = extraction.data
             snapshot = dict(post.snapshot or {})
             meta = dict(snapshot.get('_sync') or {})
+            if data is not None and post.date_source == 'vk_wall_timestamp' and post.source_published_at is not None:
+                try:
+                    extracted_date = datetime.fromisoformat(data.get('published_at') or '')
+                except (TypeError, ValueError):
+                    extracted_date = None
+                if (extracted_date is None or extracted_date.utcoffset() is None
+                        or extracted_date != post.source_published_at):
+                    post.next_retry_at = None
+                    post.status = 'source_changed' if post.status in ('done', 'source_changed') else 'review'
+                    post.reason = (extraction.reason if not extraction.observation_complete and extraction.status != 'ready' and extraction.reason
+                                   else 'extracted source date conflicts with proven feed date; manual review required')
+                    post.snapshot = {**snapshot, '_sync': meta, 'observed_change': data}
+                    return
             observation_complete = extraction.observation_complete or extraction.status == 'ready'
             confirmed = post.content_hash and (post.status in ('ready', 'skipped_editorial') or meta.get('ready_after_photos')
                                                or meta.get('confirmed_extraction'))
@@ -494,7 +507,8 @@ class RuntimeStore:
                     post.status, post.reason = 'review', wp_reason
                 else:
                     post.status, post.reason = extraction.status, extraction.reason or None
-            post.date_source = data.get('date_source')
+            if post.date_source != 'vk_wall_timestamp':
+                post.date_source = data.get('date_source')
             post.date_raw = data.get('published_at') or data.get('date_raw')
             observed = datetime.fromisoformat(data['published_at']) if data.get('published_at') else None
             post.source_published_at = observed if observed is not None and observed.utcoffset() is not None else None
@@ -548,6 +562,16 @@ class RuntimeStore:
             return [(f'vk:{self.settings.vk_owner_id}_{post_id}', stamp, title, body)
                     for post_id, stamp, title, body in rows]
 
+    def anchored_queue_state(self, key):
+        post_id, = self._ids((key,))
+        with self.db.session() as s:
+            post = s.scalar(select(SourcePost).where(SourcePost.source == 'vk',
+                SourcePost.owner_id == self.settings.vk_owner_id, SourcePost.post_id == post_id))
+            if post is None:
+                raise ValueError('missing discovered post')
+            check = ((post.snapshot or {}).get('_sync') or {}).get('wordpress_duplicate_check') or {}
+            return post.status, post.reason, check.get('status'), post.next_retry_at
+
     def source_review(self, key, reason):
         post_id, = self._ids((key,))
         with self.db.session() as s:
@@ -585,8 +609,9 @@ class RuntimeStore:
                 meta['wordpress_duplicate_check'] = asdict(result)
                 snapshot['_sync'] = meta
                 post.snapshot = snapshot
-                post.reason = ('WordPress source marker matched; exact identity requires recheck'
-                               if result.status == 'match' else WP_ABSENCE_UNCERTAIN)
+                if result.status != 'absent':
+                    post.reason = ('WordPress source marker matched; exact identity requires recheck'
+                                   if result.status == 'match' else WP_ABSENCE_UNCERTAIN)
 
     def download_photos(self, key, adapter, lock):
         """Persist expected bytes before writing, then verify the file before readiness."""
@@ -867,7 +892,7 @@ def _scan(store, vk, start, end, limit, dry_run, lock, wp_session=None):
     return RunResult(status, len(keys), '', new, **counters)
 
 
-def _scan_anchored(store, vk, settings, end, dry_run, trigger, lock, run_id, wp_session):
+def _scan_anchored(store, vk, settings, end, dry_run, trigger, lock, run_id, wp_session, limit):
     """Keep observations while anchor traversal and reconciliation are unproven."""
     from zoneinfo import ZoneInfo
     from .adapters.vk import normalize_post_url
@@ -939,8 +964,55 @@ def _scan_anchored(store, vk, settings, end, dry_run, trigger, lock, run_id, wp_
                                        (result.status if result.status in ('absent', 'candidate') else 'uncertain', None, reason))
     lock.assert_held()
     resolved = store.commit_reconciliation(run_id, end, scanned, checks)
-    statuses = resolved.values() if resolved is not None else (value[0] for value in checks.values())
-    return RunResult('review' if any(status != 'match' for status in statuses) else 'processed', len(keys), '', new)
+    resolved = resolved if resolved is not None else {key: value[0] for key, value in checks.items()}
+    counters = dict(ready=0, review=0, skipped=0)
+    processed = 0
+    with wp_session() as wp:
+        for observation in ordered:
+            if resolved[observation.key] != 'absent':
+                continue
+            key = observation.key
+            status, reason, duplicate_status, retry_at = store.anchored_queue_state(key)
+            if not (status in ('discovered', 'retryable_error')
+                    or (status == 'ready' and duplicate_status is None)
+                    or (status == 'review' and reason == PHOTOS_PENDING)):
+                continue
+            if retry_at is not None and retry_at > datetime.now(timezone.utc):
+                continue
+            if processed >= limit:
+                break
+            processed += 1
+            lock.assert_held()
+            extraction = vk.extract(key)
+            lock.assert_held()
+            store.save_post(key, extraction)
+            if extraction.status in ('auth_required', 'access_restricted', 'retryable_error'):
+                return RunResult(extraction.status if extraction.status != 'retryable_error' else 'incomplete',
+                                 len(keys), extraction.reason, new, **counters)
+            status, reason, _, _ = store.anchored_queue_state(key)
+            if status != 'ready' and not (status == 'review' and reason == PHOTOS_PENDING):
+                counters['review' if status == 'review' else 'skipped'] += 1
+                continue
+            data = extraction.data or {}
+            lock.assert_held()
+            duplicate = wp.find(key, data.get('title') or '', data.get('text') or '')
+            lock.assert_held()
+            if status == 'ready':
+                store.text_review(key, duplicate)
+            else:
+                store.photo_review(key, duplicate)
+                if duplicate.status == 'absent':
+                    from .media import PhotoAccessError
+                    try:
+                        store.download_photos(key, vk, lock)
+                    except PhotoAccessError as exc:
+                        return RunResult(exc.status, len(keys), 'VK photo access stopped', new, **counters)
+            if duplicate.status == 'auth_required':
+                return RunResult('auth_required', len(keys), duplicate.reason, new, **counters)
+            status, _, _, _ = store.anchored_queue_state(key)
+            counters['ready' if status == 'ready' else 'review'] += 1
+    return RunResult('review' if any(status != 'match' for status in resolved.values()) else 'processed',
+                     len(keys), '', new, **counters)
 
 
 def run_once(settings, db, vk=None, *, store=None, wp=None, trigger='manual', dry_run=False, limit=None, now=None, start=None, end=None):
@@ -963,7 +1035,8 @@ def run_once(settings, db, vk=None, *, store=None, wp=None, trigger='manual', dr
                 with (nullcontext(vk) if vk is not None else _vk_session(settings)) as scanner:
                     if anchored:
                         scanned = _scan_anchored(store, scanner, settings, end, dry_run, trigger, lock, run_id,
-                                                 (lambda: nullcontext(wp)) if wp is not None else (lambda: _wp_session(settings)))
+                                                 (lambda: nullcontext(wp)) if wp is not None else (lambda: _wp_session(settings)),
+                                                 min(limit or settings.max_posts_per_run, settings.max_posts_per_run))
                     else:
                         scanned = _scan(store, scanner, start, end, min(limit or settings.max_posts_per_run, settings.max_posts_per_run), dry_run, lock,
                                         (lambda: nullcontext(wp)) if wp is not None else (lambda: _wp_session(settings)))
