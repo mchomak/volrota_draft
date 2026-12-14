@@ -6,11 +6,45 @@ import re
 from urllib.parse import parse_qs, urlsplit
 from urllib.error import HTTPError
 from urllib.request import HTTPRedirectHandler, Request, build_opener
+from urllib.parse import urlencode
+from urllib.error import URLError
+import json
+import time
+from hashlib import sha256
 
 from ..browser import trusted_vk_url, vk_access
 
 _ID = re.compile(r'wall(-?\d+)_(\d+)/?\Z')
 _VIDEO_EMBED_HOSTS = {'vk.com', 'vk.ru', 'www.vk.com', 'www.vk.ru', 'vkvideo.ru'}
+
+
+class VKApiError(RuntimeError):
+    def __init__(self, status):
+        self.status = status
+        super().__init__('VK API request failed')
+
+
+def _wall_item_fingerprint(item):
+    attachments = []
+    for attachment in item.get('attachments', []) if isinstance(item, dict) else []:
+        if not isinstance(attachment, dict):
+            attachments.append(('invalid',))
+            continue
+        kind = attachment.get('type')
+        medium = attachment.get(kind) if isinstance(kind, str) else None
+        if not isinstance(medium, dict):
+            attachments.append((kind, 'invalid'))
+            continue
+        sizes = medium.get('sizes') or []
+        size_sig = tuple((size.get('width'), size.get('height'),
+                          sha256(size['url'].encode()).hexdigest() if isinstance(size.get('url'), str) else None)
+                         for size in sizes if isinstance(size, dict)) if isinstance(sizes, list) else ()
+        attachments.append((kind, medium.get('owner_id'), medium.get('id'), bool(medium.get('access_key')),
+                            medium.get('is_private'), medium.get('type'), medium.get('player'), size_sig))
+    copies = tuple((p.get('owner_id'), p.get('id'), p.get('date'), p.get('text'))
+                   for p in item.get('copy_history', []) if isinstance(p, dict)) if isinstance(item, dict) else ()
+    return (item.get('owner_id'), item.get('id'), item.get('date'), item.get('text'),
+            item.get('post_type'), item.get('is_deleted'), item.get('signer_id'), copies, tuple(attachments))
 
 
 class _NoRedirect(HTTPRedirectHandler):
@@ -318,23 +352,33 @@ class _SinglePostCapture:
 
 
 class VKAdapter:
-    def __init__(self, page=None, community_url='https://vk.ru/volrota', owner=-158520732, max_steps=40):
+    def __init__(self, page=None, community_url='https://vk.ru/volrota', owner=-158520732, max_steps=40,
+                 service_key=None, reserve_call=None, api_version='5.199', max_pages=100):
         parsed = urlsplit(community_url)
         if not trusted_vk_url(community_url) or parsed.query or parsed.fragment:
             raise ValueError('Untrusted community URL')
         if max_steps < 1:
             raise ValueError('max_steps must be positive')
         self.page, self.community_url, self.owner, self.max_steps = page, community_url, owner, max_steps
+        self.service_key, self.reserve_call = service_key, reserve_call
+        self.api_version, self.max_pages = api_version, max_pages
+        self.api_calls = 0
+        self.scan_anchor = None
         self.cache = {}
+        self.raw_posts = {}
         self.photo_urls = {}
+        self.video_cache = {}
 
     def scan(self, start: datetime, end: datetime) -> ScanResult:
         if start.utcoffset() is None or end.utcoffset() is None or start >= end:
             raise ValueError('Scan interval must contain ordered aware datetimes')
         self.cache = {}
+        self.raw_posts = {}
         self.photo_urls = {}
+        if self.service_key:
+            return self._api_scan(start, end)
         if self.page is None:
-            return ScanResult((), False, 'VK browser backend unavailable')
+            return ScanResult((), False, 'VK service key is not configured', 'auth_required')
         from legacy.volrota_bulk_v12 import SCAN_JS
         inventory = _WallInventory(self.owner, start, end, self.page.main_frame)
         visible = set()
@@ -378,6 +422,10 @@ class VKAdapter:
         return result(found(), False, 'VK feed completeness cannot be proven')
 
     def extract(self, post: str) -> ExtractResult:
+        if self.service_key:
+            return self._api_extract(post)
+        if self.page is None:
+            return ExtractResult('auth_required', None, 'VK service key is not configured')
         if self.page is None or not isinstance(post, str) or not re.fullmatch(r'vk:-?\d+_\d+', post):
             return ExtractResult('review', None, 'VK page or source identity unavailable')
         if post in self.cache:
@@ -445,7 +493,7 @@ class VKAdapter:
             try:
                 # APIRequestContext buffers the entire response before body() can be
                 # inspected. Stream instead, with only cookies scoped to this URL.
-                cookies = self.page.context.cookies([url])
+                cookies = self.page.context.cookies([url]) if self.page is not None else []
                 values = [(c['name'], c['value']) for c in cookies]
                 if any(any(ch in str(part) for ch in '\r\n;') for pair in values for part in pair):
                     raise MediaError('invalid cookie')
@@ -473,3 +521,244 @@ class VKAdapter:
             except Exception:
                 continue
         raise MediaError('photo unavailable or invalid')
+
+    def _api_call(self, method, **params):
+        """One counted VK method attempt. Secrets and response URLs are never logged."""
+        self._reserve(method)
+        self.api_calls += 1
+        fields = {**params, 'access_token': self.service_key, 'v': self.api_version}
+        request = Request('https://api.vk.com/method/' + method, data=urlencode(fields).encode(),
+                          headers={'Content-Type': 'application/x-www-form-urlencoded'})
+        for attempt in range(3):
+            try:
+                with build_opener().open(request, timeout=20) as response:
+                    payload = json.loads(response.read(2_000_001))
+                if not isinstance(payload, dict):
+                    raise ValueError('invalid VK response')
+                error = payload.get('error')
+                if error:
+                    code = error.get('error_code') if isinstance(error, dict) else None
+                    if code in (5, 14, 17):
+                        raise VKApiError('auth_required')
+                    if code in (6, 10, 29) and attempt < 2:
+                        time.sleep(min(2 ** attempt, 4))
+                        self._reserve(method)
+                        self.api_calls += 1
+                        continue
+                    if code in (6, 29):
+                        raise VKApiError('access_restricted')
+                    raise VKApiError('access_restricted')
+                if 'response' not in payload:
+                    raise ValueError('invalid VK response')
+                return payload['response']
+            except VKApiError:
+                raise
+            except HTTPError as exc:
+                exc.close()
+                if exc.code in (401, 403):
+                    raise VKApiError('access_restricted') from None
+                if (exc.code in (408, 429) or 500 <= exc.code < 600) and attempt < 2:
+                    time.sleep(min(2 ** attempt, 4))
+                    self._reserve(method)
+                    self.api_calls += 1
+                    continue
+                raise VKApiError('access_restricted' if exc.code == 429 else
+                                 'retryable_error' if exc.code == 408 or exc.code >= 500 else 'access_restricted') from None
+            except (TimeoutError, URLError, OSError, ValueError, json.JSONDecodeError):
+                if attempt >= 2:
+                    raise VKApiError('retryable_error') from None
+                time.sleep(min(2 ** attempt, 4))
+                self._reserve(method)
+                self.api_calls += 1
+
+    def check_access(self):
+        if not self.service_key:
+            return 'auth_required'
+        try:
+            response = self._api_call('wall.get', owner_id=self.owner, count=1,
+                                      offset=0, filter='owner', extended=0)
+            if (not isinstance(response, dict) or type(response.get('count')) is not int
+                    or not isinstance(response.get('items'), list)):
+                return 'access_restricted'
+            return 'ok'
+        except VKApiError as exc:
+            return exc.status
+
+    def _reserve(self, method):
+        if self.reserve_call:
+            try:
+                self.reserve_call(method)
+            except VKApiError:
+                raise
+            except Exception:
+                raise VKApiError('budget_exhausted') from None
+
+    def _api_scan(self, start, end):
+        found, seen = {}, {}
+        page_signatures = []
+        try:
+            for page_no in range(self.max_pages):
+                offset = page_no * 99
+                wall = self._api_call('wall.get', owner_id=self.owner, count=100,
+                                      offset=offset, filter='owner', extended=0)
+                if not isinstance(wall, dict) or type(wall.get('count')) is not int or not isinstance(wall.get('items'), list):
+                    raise ValueError('invalid wall response')
+                total, items = wall['count'], wall['items']
+                if offset > total or len(items) > 100 or offset + len(items) > total:
+                    raise ValueError('invalid wall page')
+                signature = tuple((item.get('owner_id'), item.get('id'), item.get('date'))
+                                  for item in items if isinstance(item, dict))
+                fingerprint = tuple(_wall_item_fingerprint(item) for item in items)
+                page_signatures.append((signature, fingerprint))
+                if page_no == 0:
+                    original_total = total
+                elif total != original_total:
+                    raise ValueError('wall changed during scan')
+                elif not signature or not previous_page or signature[0] != previous_page[-1]:
+                    # A one-item overlap proves the page boundary did not shift.
+                    raise ValueError('wall page boundary shifted during scan')
+                previous_page = signature
+                for item in items:
+                    if (not isinstance(item, dict) or type(item.get('owner_id')) is not int
+                            or item['owner_id'] != self.owner or type(item.get('id')) is not int
+                            or item['id'] <= 0 or type(item.get('date')) is not int or item['date'] <= 0):
+                        raise ValueError('invalid wall item')
+                    key = f"vk:{self.owner}_{item['id']}"
+                    stamp = datetime.fromtimestamp(item['date'], timezone.utc)
+                    old = seen.get(key)
+                    if old is not None and old != stamp:
+                        raise ValueError('conflicting duplicate post')
+                    seen[key] = stamp
+                    if start <= stamp < end:
+                        found[key] = stamp
+                    if key not in self.cache:
+                        result = _api_extraction(item, stamp)
+                        self.cache[key] = result
+                        self.raw_posts[key] = item
+                        self._remember_photo_urls(key, item)
+                # wall.get is newest-first apart from a possible pinned entry.
+                # Once a later page is wholly before the requested boundary,
+                # older pages cannot add posts to this scan window.
+                window_complete = (offset + len(items) >= total or
+                                   (page_no > 0 and bool(items) and all(
+                                       datetime.fromtimestamp(p['date'], timezone.utc) < start for p in items)))
+                if window_complete:
+                    # VK has no snapshot cursor. A second bounded pass proves that
+                    # every observed page in this scan window stayed stable.
+                    for verify_no, (expected_ids, expected_body) in enumerate(page_signatures):
+                        verify_offset = verify_no * 99
+                        verify = self._api_call('wall.get', owner_id=self.owner, count=100,
+                                                offset=verify_offset, filter='owner', extended=0)
+                        if (not isinstance(verify, dict) or verify.get('count') != original_total
+                                or not isinstance(verify.get('items'), list)
+                                or tuple((p.get('owner_id'), p.get('id'), p.get('date')) for p in verify['items'] if isinstance(p, dict)) != expected_ids
+                                or tuple(_wall_item_fingerprint(p) for p in verify['items']) != expected_body):
+                            raise ValueError('wall changed during verification pass')
+                    observations = tuple(ScanObservation(key, 'https://vk.ru/wall' + key[3:], stamp)
+                                         for key, stamp in sorted(found.items(), key=lambda row: (row[1], int(row[0].split('_')[1]))))
+                    anchor_reached = self.scan_anchor if self.scan_anchor in seen else None
+                    if self.scan_anchor and anchor_reached is None:
+                        return ScanResult(tuple(o.key for o in observations), False,
+                                          'configured scan anchor was not observed',
+                                          'access_restricted', observations=observations)
+                    return ScanResult(tuple(o.key for o in observations), True, '',
+                                      observations=observations, reached_anchor=anchor_reached)
+                if not items:
+                    raise ValueError('empty wall page before end')
+            observations = tuple(ScanObservation(key, 'https://vk.ru/wall' + key[3:], stamp) for key, stamp in found.items())
+            return ScanResult(tuple(o.key for o in observations), False, 'VK page limit reached', observations=observations)
+        except VKApiError as exc:
+            observations = tuple(ScanObservation(key, 'https://vk.ru/wall' + key[3:], stamp) for key, stamp in found.items())
+            return ScanResult(tuple(o.key for o in observations), False, 'VK API access or availability failure', exc.status, observations)
+        except Exception:
+            observations = tuple(ScanObservation(key, 'https://vk.ru/wall' + key[3:], stamp) for key, stamp in found.items())
+            return ScanResult(tuple(o.key for o in observations), False, 'VK scan incomplete or response changed', 'retryable_error', observations)
+
+    def _remember_photo_urls(self, key, item):
+        for attachment in item.get('attachments', []):
+            if not isinstance(attachment, dict) or attachment.get('type') != 'photo':
+                continue
+            photo = attachment.get('photo')
+            if not isinstance(photo, dict):
+                continue
+            sizes = photo.get('sizes') or []
+            if not isinstance(sizes, list):
+                continue
+            choices = [size for size in sizes if isinstance(size, dict) and isinstance(size.get('url'), str)]
+            choices.sort(key=lambda s: (int(s.get('width') or 0) * int(s.get('height') or 0)), reverse=True)
+            self.photo_urls[(key, photo.get('owner_id'), photo.get('id'))] = [s['url'] for s in choices]
+
+    def _api_extract(self, post):
+        if not isinstance(post, str) or not re.fullmatch(r'vk:-?\d+_\d+', post):
+            return ExtractResult('review', None, 'invalid VK identity')
+        if post in self.cache:
+            item = self.raw_posts.get(post)
+            if item is not None:
+                self.cache[post] = self._api_enrich_videos(post, item, self.cache[post])
+            return self.cache[post]
+        try:
+            result = self._api_call('wall.getById', posts=post[3:], copy_history_depth=0)
+            items = result.get('items') if isinstance(result, dict) else result
+            if not isinstance(items, list) or len(items) != 1 or not isinstance(items[0], dict):
+                return ExtractResult('review', None, 'VK post not found or ambiguous')
+            item = items[0]
+            if item.get('owner_id') != self.owner or item.get('id') != int(post.split('_')[1]):
+                return ExtractResult('review', None, 'VK post identity mismatch')
+            if type(item.get('date')) is not int or item['date'] <= 0:
+                return ExtractResult('review', None, 'VK publication date unavailable')
+            stamp = datetime.fromtimestamp(item['date'], timezone.utc)
+            extracted = _api_extraction(item, stamp)
+            extracted = self._api_enrich_videos(post, item, extracted)
+            self._remember_photo_urls(post, item)
+            self.raw_posts[post] = item
+            self.cache[post] = extracted
+            return extracted
+        except VKApiError as exc:
+            return ExtractResult(exc.status, None, 'VK API access or availability failure')
+        except Exception:
+            return ExtractResult('retryable_error', None, 'VK extraction failed')
+
+    def _api_enrich_videos(self, post, item, extracted):
+        if not extracted.data or not extracted.data.get('videos'):
+            return extracted
+        enriched = []
+        try:
+            for video in extracted.data['videos']:
+                candidate = dict(video)
+                owner, media_id = candidate['owner_id'], candidate['media_id']
+                raw = next((attachment.get('video') for attachment in item.get('attachments', [])
+                            if isinstance(attachment, dict) and attachment.get('type') == 'video'
+                            and isinstance(attachment.get('video'), dict)
+                            and attachment['video'].get('owner_id') == owner
+                            and attachment['video'].get('id') == media_id), None)
+                cache_key = (owner, media_id)
+                cached_player = self.video_cache.get(cache_key)
+                embed = (_verified_api_embed({**raw, 'player': cached_player})
+                         if cached_player and raw else None) or _verified_api_embed(raw or {})
+                if embed is None and raw and not (raw.get('access_key') or raw.get('is_private')):
+                    response = self._api_call('video.get', videos=f'{owner}_{media_id}')
+                    entries = response.get('items') if isinstance(response, dict) else None
+                    if isinstance(entries, list):
+                        match = next((entry for entry in entries if isinstance(entry, dict)
+                                      and entry.get('owner_id') == owner and entry.get('id') == media_id), None)
+                        embed = _verified_api_embed({**raw, **match}) if match else None
+                if embed:
+                    self.video_cache[cache_key] = embed
+                    candidate.update(embed_url=embed, embed_verified=True)
+                enriched.append(candidate)
+        except VKApiError as exc:
+            return ExtractResult(exc.status, extracted.data, 'VK video metadata unavailable')
+        data = {**extracted.data, 'videos': enriched}
+        if all(video.get('embed_verified') for video in enriched) and extracted.reason == 'VK video embed requires verification':
+            return ExtractResult('ready', data, '', observation_complete=True)
+        if not all(video.get('embed_verified') for video in enriched):
+            return ExtractResult('review', data, 'VK video embed requires verification', observation_complete=True)
+        return ExtractResult(extracted.status, data, extracted.reason, extracted.observation_complete)
+
+
+def check_vk_api(settings, reserve_call=None):
+    """Probe service-key access without printing or returning credential data."""
+    adapter = VKAdapter(community_url=settings.vk_community_url, owner=settings.vk_owner_id,
+                        service_key=settings.vk_service_key, api_version=settings.vk_api_version,
+                        reserve_call=reserve_call)
+    return adapter.check_access()

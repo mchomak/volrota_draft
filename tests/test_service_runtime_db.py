@@ -626,7 +626,7 @@ def test_extract_one_reports_downloads_before_authorization_failure(store, tmp_p
             return body, details
     adapter = Adapter()
     @contextmanager
-    def session(settings): yield adapter
+    def session(settings, db=None, run_id=None): yield adapter
     monkeypatch.setattr(runtime, '_vk_session', session)
     result = runtime.extract_one(store.settings, store.db, 'https://vk.ru/wall-1_29')
     assert result['status'] == 'auth_required'

@@ -109,7 +109,7 @@ def test_cli_run_uses_runtime_browser_session(monkeypatch, capsys):
 def test_auth_status_uses_separate_locked_profiles(monkeypatch, capsys):
     from contextlib import contextmanager
     from types import SimpleNamespace
-    from volrota_sync import browser, config, db
+    from volrota_sync import browser, config, db, cli
     monkeypatch.setattr(config.Settings, 'from_env', lambda: SimpleNamespace(database_url='unused'))
     class Database:
         def __init__(self, url): self.engine = SimpleNamespace(dispose=lambda: None)
@@ -117,9 +117,10 @@ def test_auth_status_uses_separate_locked_profiles(monkeypatch, capsys):
         def run_lock(self): yield SimpleNamespace(assert_held=lambda: None)
     monkeypatch.setattr(db, 'Database', Database)
     calls = []
+    monkeypatch.setattr(cli, 'vk_api_auth_status', lambda settings, database: calls.append(('vk_api', {})) or 'ok')
     monkeypatch.setattr(browser, 'check_authorization', lambda settings, service, **kw: calls.append((service, kw)) or 'ok')
     assert main(['auth-status']) == 0
-    assert [service for service, _ in calls] == ['vk', 'wordpress']
+    assert [service for service, _ in calls] == ['vk_api', 'wordpress']
 
 
 def test_status_lists_exhausted_source_ids_without_snapshot(monkeypatch, capsys):

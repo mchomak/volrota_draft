@@ -13,6 +13,18 @@ class LockBusyError(RuntimeError):
     pass
 
 
+def vk_api_auth_status(settings, db):
+    """Check the configured VK service key through the API and shared quota."""
+    from .adapters.vk import VKAdapter
+    from .vk_budget import reserve_vk_api_call
+
+    reserve = lambda method: reserve_vk_api_call(db, settings, method)
+    adapter = VKAdapter(community_url=settings.vk_community_url, owner=settings.vk_owner_id,
+                        service_key=settings.vk_service_key, reserve_call=reserve,
+                        api_version=settings.vk_api_version, max_pages=settings.vk_api_max_pages)
+    return adapter.check_access()
+
+
 def reconcile(settings, db, intent_id, confirm=False):
     """Re-read one unresolved intent; only explicit confirmation commits a match."""
     from sqlalchemy import select
@@ -121,7 +133,10 @@ def main(argv=None):
                     results = {}
                     for service in services:
                         lock.assert_held()
-                        results[service] = check_authorization(settings, service, setup=args.command == 'auth-setup')
+                        if service == 'vk':
+                            results[service] = vk_api_auth_status(settings, db)
+                        else:
+                            results[service] = check_authorization(settings, service, setup=args.command == 'auth-setup')
                 print(json.dumps(results), flush=True)
                 return 0 if all(value == 'ok' for value in results.values()) else 2
             if args.command == 'extract-one':
@@ -162,8 +177,9 @@ def main(argv=None):
                 print(json.dumps(asdict(result), ensure_ascii=False), flush=True)
                 return result
             if args.command == 'scheduler':
-                from .scheduler import serve
-                serve(lambda: run(trigger='scheduler'), settings.sync_interval_minutes, settings.run_on_startup)
+                from .scheduler import serve_nightly
+                serve_nightly(lambda: run(trigger='scheduler'), settings.sync_time,
+                              settings.sync_timezone, settings.run_on_startup)
                 return 0
             options = {'dry_run': args.dry_run}
             if args.command == 'run-once': options['limit'] = args.limit

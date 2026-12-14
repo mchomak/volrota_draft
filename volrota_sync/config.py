@@ -3,6 +3,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from os import environ
 from pathlib import Path
+import re
 from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -15,6 +16,10 @@ class ConfigError(ValueError):
 class Settings:
     database_url: str = field(repr=False)
     initial_scan_from: datetime
+    vk_service_key: str = field(default='', repr=False)
+    vk_api_budget_monthly: int = 10000
+    vk_api_max_pages: int = 100
+    vk_api_version: str = '5.199'
     initial_scan_anchor_url: str | None = None
     vk_community_url: str = "https://vk.ru/volrota"
     vk_owner_id: int = -158520732
@@ -25,7 +30,7 @@ class Settings:
     browser_mode: str = "headless"
     browser_profile_dir: Path = Path('/data/browser-state')
     browser_timeout_seconds: int = 60
-    sync_interval_minutes: int = 60
+    sync_time: str = '02:00'
     sync_timezone: str = "Europe/Moscow"
     run_on_startup: bool = False
     lookback_hours: int = 72
@@ -68,6 +73,9 @@ class Settings:
         tz = e.get('SYNC_TIMEZONE', 'Europe/Moscow')
         try: ZoneInfo(tz)
         except (ZoneInfoNotFoundError, ValueError): raise ConfigError('invalid SYNC_TIMEZONE') from None
+        sync_time = e.get('SYNC_TIME', '02:00')
+        if not isinstance(sync_time, str) or not re.fullmatch(r'(?:[01]\d|2[0-3]):[0-5]\d', sync_time):
+            raise ConfigError('SYNC_TIME must use HH:MM')
         mode = e.get('BROWSER_MODE', 'headless')
         if mode not in ('headless', 'headed'): raise ConfigError('invalid BROWSER_MODE')
         backend = e.get('WP_BACKEND', 'browser')
@@ -88,11 +96,18 @@ class Settings:
                 raise ValueError()
         except (ValueError, TypeError):
             raise ConfigError('INITIAL_SCAN_ANCHOR_URL must be a canonical post URL for VK_OWNER_ID') from None
-        return cls(database_url, start, initial_scan_anchor_url=anchor, vk_community_url=e.get('VK_COMMUNITY_URL', 'https://vk.ru/volrota'), vk_owner_id=owner,
+        api_key = e.get('VK_SERVICE_KEY', e.get('vk_service_key', '')).strip()
+        if any(ch in api_key for ch in '\r\n'):
+            raise ConfigError('VK_SERVICE_KEY is invalid')
+        return cls(database_url, start, vk_service_key=api_key,
+                   vk_api_budget_monthly=positive('VK_API_BUDGET_MONTHLY', 10000),
+                   vk_api_max_pages=positive('VK_API_MAX_PAGES', 100),
+                   vk_api_version=e.get('VK_API_VERSION', '5.199'),
+                   initial_scan_anchor_url=anchor, vk_community_url=e.get('VK_COMMUNITY_URL', 'https://vk.ru/volrota'), vk_owner_id=owner,
                    wp_base_url=e.get('WP_BASE_URL', 'https://volrota.ru'), wp_category=e.get('WP_CATEGORY', 'Новости Движения'),
                    wp_write_enabled=boolean('WP_WRITE_ENABLED', False), wp_backend=backend, browser_mode=mode,
                    browser_profile_dir=Path(e.get('BROWSER_PROFILE_DIR', '/data/browser-state')),
-                   browser_timeout_seconds=positive('BROWSER_TIMEOUT_SECONDS', 60), sync_interval_minutes=positive('SYNC_INTERVAL_MINUTES', 60),
+                   browser_timeout_seconds=positive('BROWSER_TIMEOUT_SECONDS', 60), sync_time=sync_time,
                    sync_timezone=tz, run_on_startup=boolean('RUN_ON_STARTUP', False), lookback_hours=positive('LOOKBACK_HOURS', 72),
                    include_photos=boolean('INCLUDE_PHOTOS', True), include_video=boolean('INCLUDE_VIDEO', True),
                    max_posts_per_run=positive('MAX_POSTS_PER_RUN', 100), media_dir=Path(e.get('MEDIA_DIR', '/data/media')),

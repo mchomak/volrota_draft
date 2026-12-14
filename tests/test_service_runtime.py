@@ -205,20 +205,24 @@ def test_regular_photo_download_requires_complete_scan_and_proven_wp_absence():
 def test_regular_photo_queue_runs_oldest_first_and_stops_on_wp_auth():
     from volrota_sync.adapters.wordpress import DuplicateResult
     class WP:
-        def __init__(self): self.calls = []
+        def __init__(self, events): self.calls, self.events = [], events
         def find(self, key, title, body):
             self.calls.append(key)
+            self.events.append(('wp_find', key))
             return DuplicateResult('auth_required')
     keys = ('vk:-158520732_2', 'vk:-158520732_1')
     class PhotoVK(VK):
         def extract(self, key):
             day = '02' if key.endswith('_2') else '01'
             return SimpleNamespace(status='ready', data={'title': 'A', 'text': 'B', 'published_at': f'2026-06-{day}T00:00:00+00:00', 'photos': [{'type': 'photo'}]}, reason='')
-    store, wp = PhotoStore(), WP()
+    store = PhotoStore()
+    wp = WP(store.events)
     result = run_once(settings(), DB(), PhotoVK(ScanResult(keys, True, '')), store=store, wp=wp, now=NOW)
     assert wp.calls == [keys[1]]
     assert result.status == 'auth_required'
-    assert not any(e[0] in ('download', 'checkpoint', 'review') for e in store.events)
+    names = [e[0] for e in store.events]
+    assert names.index('checkpoint') < names.index('wp_find')
+    assert not any(e[0] in ('download', 'review') for e in store.events)
 
 
 class PhotoStore(Store):
@@ -307,22 +311,37 @@ def test_first_run_initializes_anchor_after_feed_without_advancing_or_processing
 def test_proven_anchor_scan_checks_posts_oldest_first_and_commits_once():
     from volrota_sync.adapters.vk import ScanObservation
     from volrota_sync.adapters.wordpress import DuplicateResult
+    events = []
     class AnchorStore(Store):
         def __init__(self): super().__init__(); self.saved = None
         def anchor(self): return ScanObservation('vk:-1_1', 'https://vk.ru/wall-1_1', datetime(2026, 1, 1, tzinfo=timezone.utc))
         def record_observations(self, observations): pass
         def verified_mapping_ids(self, keys): return {'vk:-1_1': 42}
-        def commit_reconciliation(self, run_id, end, scan, checks): self.saved = checks
+        def commit_reconciliation(self, run_id, end, scan, checks):
+            events.append('commit_reconciliation')
+            self.saved = checks
+        def complete_scan(self, *args):
+            events.append('complete_scan')
+            super().complete_scan(*args)
     class WP:
         def __init__(self): self.calls = []
-        def find_exact(self, key): self.calls.append(key); return DuplicateResult('uncertain')
+        def find_exact(self, key):
+            events.append('wordpress')
+            self.calls.append(key)
+            return DuplicateResult('uncertain')
     class Scanner(VK):
         def scan(self, start, end):
             posts = [ScanObservation(f'vk:-1_{i}', f'https://vk.ru/wall-1_{i}', datetime(2026, 1, i, tzinfo=timezone.utc)) for i in [3, 1, 2]]
             return ScanResult(tuple(p.key for p in posts), True, 'anchor reached', observations=tuple(posts), reached_anchor='vk:-1_1')
+        def extract(self, key):
+            events.append('vk_extract')
+            return SimpleNamespace(status='ready', data={'title': 'Title', 'text': 'Body',
+                'published_at': f'2026-01-{key.rsplit("_", 1)[1]}T00:00:00+00:00', 'photos': []}, reason='')
     cfg = settings(); cfg.initial_scan_anchor_url = 'https://vk.ru/wall-1_1'; cfg.vk_owner_id = -1; cfg.sync_timezone = 'UTC'
     store, wp = AnchorStore(), WP()
     run_once(cfg, DB(), Scanner(None), store=store, wp=wp, now=NOW)
+    assert events.index('complete_scan') < events.index('wordpress')
+    assert max(i for i, event in enumerate(events) if event == 'vk_extract') < events.index('wordpress')
     assert wp.calls == ['vk:-1_2', 'vk:-1_3']
     assert store.saved == {'vk:-1_1': ('match', 42), 'vk:-1_2': ('uncertain', None, 'WordPress match is unresolved'), 'vk:-1_3': ('uncertain', None, 'WordPress match is unresolved')}
 
@@ -406,7 +425,48 @@ def test_text_recheck_persists_failed_observation_and_continues_tail():
     result = run_once(settings(), DB(), TextVK(), store=store, wp=WP(), now=NOW)
     assert result.status == 'incomplete'
     assert any(e[0] == 'post' and e[1] == keys[0] and e[2].status == 'retryable_error' for e in store.events)
-    assert any(e[0] == 'text_review' and e[1] == keys[1] for e in store.events)
+    assert not any(e[0] == 'text_review' for e in store.events)
+
+
+def test_legacy_text_queue_is_rechecked_before_wordpress_session(monkeypatch):
+    from contextlib import contextmanager
+    from volrota_sync.adapters.wordpress import DuplicateResult
+    from volrota_sync import runtime
+    key = 'vk:-158520732_41'
+    stamp = datetime(2026, 6, 1, tzinfo=timezone.utc)
+    state = {'wp_open': False}
+
+    class TextStore(Store):
+        def candidates(self, keys, limit): return []
+        def text_candidates(self, limit): return [(key, stamp, 'Title', 'Body')]
+        def text_review(self, key, result): self.events.append(('text_review', key, result))
+
+    class TextVK(VK):
+        def __init__(self): super().__init__(ScanResult((), True, ''))
+        def extract(self, post):
+            assert not state['wp_open'], 'VK read occurred after WordPress session started'
+            return SimpleNamespace(status='ready', data={
+                'title': 'Title', 'text': 'Body', 'published_at': stamp.isoformat(), 'photos': []}, reason='')
+
+    class WP:
+        def find(self, *args):
+            assert state['wp_open']
+            return DuplicateResult('absent')
+
+    @contextmanager
+    def wp_session(_settings):
+        state['wp_open'] = True
+        try:
+            yield WP()
+        finally:
+            state['wp_open'] = False
+
+    monkeypatch.setattr(runtime, '_wp_session', wp_session)
+    store = TextStore()
+    result = run_once(settings(), DB(), TextVK(), store=store, now=NOW)
+    assert result.status == 'processed'
+    names = [event[0] for event in store.events]
+    assert names.index('checkpoint') < names.index('text_review')
 
 
 def test_text_recheck_records_new_photos_and_changed_date():

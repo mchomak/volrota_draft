@@ -1,7 +1,7 @@
 """Read-only synchronization under the PostgreSQL advisory lock."""
 from contextlib import contextmanager, nullcontext
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from hashlib import sha256
 from html import unescape
@@ -31,6 +31,9 @@ class RunResult:
     ready: int = 0
     review: int = 0
     skipped: int = 0
+    api_calls: int = 0
+    api_budget_used: int = 0
+    api_budget_remaining: int | None = None
 
 
 def validated_anchor(key, initial_from, timezone_name, extraction):
@@ -419,7 +422,7 @@ class RuntimeStore:
                 post.snapshot = {**snapshot, '_sync': meta, 'observed_change': data}
                 return
             if data is None:
-                if extraction.status in ('auth_required', 'access_restricted'):
+                if extraction.status in ('auth_required', 'access_restricted', 'budget_exhausted'):
                     meta['read_issue'] = extraction.reason or 'VK access requires operator review'
                     if post.status not in ('done', 'source_changed', 'duplicate_candidate'):
                         post.status, post.reason = 'review', meta['read_issue']
@@ -701,9 +704,26 @@ class RuntimeStore:
 
 
 @contextmanager
-def _vk_session(settings):
-    with browser_page(settings, 'vk') as page:
-        yield VKAdapter(page=page, community_url=settings.vk_community_url, owner=settings.vk_owner_id)
+def _vk_session(settings, db=None, run_id=None):
+    """VK reads use the service API; Chromium is reserved for WordPress."""
+    reserve = None
+    if db is not None:
+        from .vk_budget import reserve_vk_api_call
+        reserve = lambda method: reserve_vk_api_call(db, settings, method, run_id=run_id)
+    adapter = VKAdapter(community_url=settings.vk_community_url, owner=settings.vk_owner_id,
+                        service_key=settings.vk_service_key, api_version=settings.vk_api_version,
+                        max_pages=settings.vk_api_max_pages, reserve_call=reserve)
+    if db is not None:
+        # A previously verified player URL is durable media metadata. Reuse it
+        # only after binding it again to the exact API attachment identity.
+        with db.session() as session:
+            rows = session.execute(select(PostMedia.vk_owner_id, PostMedia.vk_media_id,
+                                          PostMedia.embed_url).join(SourcePost).where(
+                SourcePost.source == 'vk', SourcePost.owner_id == settings.vk_owner_id,
+                PostMedia.kind == 'video', PostMedia.embed_url.is_not(None))).all()
+        adapter.video_cache.update({(owner, media_id): player for owner, media_id, player in rows
+                                    if owner is not None and media_id is not None and player})
+    yield adapter
 
 
 @contextmanager
@@ -721,9 +741,9 @@ def extract_one(settings, db, url):
         if not lock:
             raise RuntimeError('another run holds the lock')
         lock.assert_held()
-        with _vk_session(settings) as adapter:
+        with _vk_session(settings, db) as adapter:
             result = adapter.extract(key)
-            if result.status in ('auth_required', 'access_restricted'):
+            if result.status in ('auth_required', 'access_restricted', 'budget_exhausted'):
                 return {'source_key': key, 'status': result.status, 'photos': 0, 'videos': 0,
                         'downloaded': 0, 'failed': 0}
             lock.assert_held()
@@ -758,7 +778,7 @@ def extract_one(settings, db, url):
 def _extract_observation(store, vk, key, start, end, dry_run, lock):
     lock.assert_held()
     extraction = vk.extract(key)
-    if extraction.status in ('auth_required', 'access_restricted'):
+    if extraction.status in ('auth_required', 'access_restricted', 'budget_exhausted'):
         return extraction
     data = extraction.data or {}
     published_at = data.get('published_at')
@@ -778,7 +798,7 @@ def _extract_observation(store, vk, key, start, end, dry_run, lock):
     return extraction
 
 
-def _scan(store, vk, start, end, limit, dry_run, lock, wp_session=None):
+def _scan(store, vk, start, end, limit, dry_run, lock, wp_session=None, on_complete=None):
     lock.assert_held()
     result = vk.scan(start, end)
     keys = tuple(dict.fromkeys(result.posts))
@@ -794,7 +814,7 @@ def _scan(store, vk, start, end, limit, dry_run, lock, wp_session=None):
     observed_photos = set()
     for key in candidates:
         extraction = _extract_observation(store, vk, key, start, end, dry_run, lock)
-        if extraction.status in ('auth_required', 'access_restricted'):
+        if extraction.status in ('auth_required', 'access_restricted', 'budget_exhausted'):
             return RunResult(extraction.status, len(keys), extraction.reason, new, **counters)
         pending_photo = False
         if not dry_run:
@@ -815,26 +835,75 @@ def _scan(store, vk, start, end, limit, dry_run, lock, wp_session=None):
         counters['review'] += store.exhausted_count()
     if not result.complete or pending or failed:
         return RunResult('incomplete', len(keys), result.reason or 'discovered posts remain queued', new, **counters)
+    # Commit the VK observation window after the full queue is durable and
+    # before opening WordPress for duplicate checks or transfer preparation.
+    if not dry_run and on_complete is not None:
+        lock.assert_held()
+        on_complete()
     photo_candidates = store.photo_candidates(limit) if not dry_run and wp_session is not None else []
-    if photo_candidates:
+    prepared_photos = []
+    for key, stamp, title, body in photo_candidates:
+        if key not in observed_photos:
+            counters['review'] += 1
+            extraction = _extract_observation(store, vk, key, start, end, False, lock)
+            if extraction.status in ('auth_required', 'access_restricted', 'budget_exhausted'):
+                lock.assert_held()
+                store.save_post(key, extraction)
+                return RunResult(extraction.status, len(keys), extraction.reason, new, **counters)
+            lock.assert_held()
+            still_pending = store.save_post(key, extraction)
+            if extraction.status == 'retryable_error':
+                return RunResult('incomplete', len(keys), extraction.reason, new, **counters)
+            if not still_pending:
+                continue
+            data = extraction.data or {}
+            try:
+                same_stamp = datetime.fromisoformat(data.get('published_at') or '') == stamp
+            except (TypeError, ValueError):
+                same_stamp = False
+            if not same_stamp:
+                return RunResult('incomplete', len(keys), 'source date changed; photo queue will be reordered', new, **counters)
+            title, body = data.get('title'), data.get('text')
+        prepared_photos.append((key, stamp, title, body))
+
+    text_candidates = store.text_candidates(limit) if not dry_run and wp_session is not None else []
+    prepared_text = []
+    for key, stamp, title, body in text_candidates:
+        lock.assert_held()
+        extraction = _extract_observation(store, vk, key, start, end, False, lock)
+        if extraction.status in ('auth_required', 'access_restricted', 'budget_exhausted'):
+            lock.assert_held()
+            store.save_post(key, extraction)
+            return RunResult(extraction.status, len(keys), extraction.reason, new, **counters)
+        if extraction.status != 'ready' or not extraction.data:
+            lock.assert_held()
+            store.save_post(key, extraction)
+            failed = True
+            continue
+        data = extraction.data
+        try:
+            unchanged_date = datetime.fromisoformat(data.get('published_at') or '') == stamp
+        except (TypeError, ValueError):
+            unchanged_date = False
+        if data.get('photos') or not unchanged_date:
+            lock.assert_held()
+            store.save_post(key, extraction)
+            store.source_review(key, 'text source changed; recheck required')
+            failed = True
+            continue
+        lock.assert_held()
+        store.save_post(key, extraction)
+        prepared_text.append((key, data))
+
+    # No VK request may occur after this point. Persist all source rechecks
+    # before opening WordPress, including for queue tails from older runs.
+    if failed:
+        return RunResult('incomplete', len(keys), 'source recheck incomplete', new, **counters)
+
+    if prepared_photos:
         from .media import PhotoAccessError
         with wp_session() as wp:
-            for key, stamp, title, body in photo_candidates:
-                if key not in observed_photos:
-                    counters['review'] += 1
-                    extraction = _extract_observation(store, vk, key, start, end, False, lock)
-                    if extraction.status in ('auth_required', 'access_restricted'):
-                        return RunResult(extraction.status, len(keys), extraction.reason, new, **counters)
-                    lock.assert_held()
-                    still_pending = store.save_post(key, extraction)
-                    if extraction.status == 'retryable_error':
-                        return RunResult('incomplete', len(keys), extraction.reason, new, **counters)
-                    if not still_pending:
-                        continue
-                    data = extraction.data
-                    if datetime.fromisoformat(data['published_at']) != stamp:
-                        return RunResult('incomplete', len(keys), 'source date changed; photo queue will be reordered', new, **counters)
-                    title, body = data.get('title'), data.get('text')
+            for key, stamp, title, body in prepared_photos:
                 lock.assert_held()
                 duplicate = wp.find(key, title or '', body or '')
                 lock.assert_held()
@@ -850,34 +919,10 @@ def _scan(store, vk, start, end, limit, dry_run, lock, wp_session=None):
                 if downloaded and not photo_failures:
                     counters['review'] -= 1
                     counters['ready'] += 1
-    text_candidates = store.text_candidates(limit) if not dry_run and wp_session is not None else []
-    if text_candidates:
+    if prepared_text:
         with wp_session() as wp:
-            for key, stamp, title, body in text_candidates:
+            for key, data in prepared_text:
                 lock.assert_held()
-                extraction = _extract_observation(store, vk, key, start, end, False, lock)
-                if extraction.status in ('auth_required', 'access_restricted'):
-                    lock.assert_held()
-                    store.save_post(key, extraction)
-                    return RunResult(extraction.status, len(keys), extraction.reason, new, **counters)
-                if extraction.status != 'ready' or not extraction.data:
-                    lock.assert_held()
-                    store.save_post(key, extraction)
-                    failed = True
-                    continue
-                data = extraction.data
-                try:
-                    unchanged_date = datetime.fromisoformat(data.get('published_at') or '') == stamp
-                except (TypeError, ValueError):
-                    unchanged_date = False
-                if data.get('photos') or not unchanged_date:
-                    lock.assert_held()
-                    store.save_post(key, extraction)
-                    store.source_review(key, 'text source changed; recheck required')
-                    failed = True
-                    continue
-                lock.assert_held()
-                store.save_post(key, extraction)
                 duplicate = wp.find(key, data.get('title') or '', data.get('text') or '')
                 lock.assert_held()
                 if duplicate.status == 'auth_required':
@@ -888,7 +933,8 @@ def _scan(store, vk, start, end, limit, dry_run, lock, wp_session=None):
                     counters['review'] += 1
     if failed:
         return RunResult('incomplete', len(keys), 'text source recheck incomplete', new, **counters)
-    status = 'review' if counters['review'] else ('processed' if new or candidates or photo_candidates else 'no_new_posts')
+    status = 'review' if counters['review'] else (
+        'processed' if new or candidates or prepared_photos or prepared_text else 'no_new_posts')
     return RunResult(status, len(keys), '', new, **counters)
 
 
@@ -905,6 +951,8 @@ def _scan_anchored(store, vk, settings, end, dry_run, trigger, lock, run_id, wp_
     if start >= end:
         return RunResult('incomplete', reason='anchor is not before scan end')
     lock.assert_held()
+    if hasattr(vk, 'scan_anchor'):
+        vk.scan_anchor = anchor.key if anchor is not None else None
     scanned = vk.scan(start, end)
     keys = tuple(dict.fromkeys(scanned.posts))
     lock.assert_held()
@@ -918,7 +966,7 @@ def _scan_anchored(store, vk, settings, end, dry_run, trigger, lock, run_id, wp_
         key = normalize_post_url(settings.initial_scan_anchor_url, settings.vk_owner_id)
         lock.assert_held()
         extraction = vk.extract(key)
-        if extraction.status in ('auth_required', 'access_restricted'):
+        if extraction.status in ('auth_required', 'access_restricted', 'budget_exhausted'):
             return RunResult(extraction.status, len(keys), extraction.reason, new)
         try:
             anchor = validated_anchor(key, settings.initial_scan_from, settings.sync_timezone, extraction)
@@ -941,6 +989,39 @@ def _scan_anchored(store, vk, settings, end, dry_run, trigger, lock, run_id, wp_
         return RunResult('incomplete', len(keys), 'scan observations are inconsistent', new)
     lock.assert_held()
     mappings = store.verified_mapping_ids(keys)
+    source_reads = {}
+    now = datetime.now(timezone.utc)
+    capture_limit = 0
+    # MAX_POSTS_PER_RUN bounds post extraction/transfer work. Prepare only the
+    # next eligible batch before WordPress; later eligible rows stay queued for
+    # the following run.
+    for observation in ordered:
+        if observation.key in mappings:
+            continue
+        if hasattr(store, 'anchored_queue_state'):
+            status, reason, duplicate_status, retry_at = store.anchored_queue_state(observation.key)
+        else:
+            status, reason, duplicate_status, retry_at = 'discovered', None, None, None
+        if not (status in ('discovered', 'retryable_error')
+                or (status == 'ready' and duplicate_status is None)
+                or (status == 'review' and reason == PHOTOS_PENDING)):
+            continue
+        if retry_at is not None and retry_at > now:
+            continue
+        if capture_limit >= limit:
+            break
+        lock.assert_held()
+        extraction = vk.extract(observation.key)
+        lock.assert_held()
+        store.save_post(observation.key, extraction)
+        source_reads[observation.key] = extraction
+        capture_limit += 1
+        if extraction.status in ('auth_required', 'access_restricted', 'retryable_error', 'budget_exhausted'):
+            status = 'incomplete' if extraction.status == 'retryable_error' else extraction.status
+            return RunResult(status, len(keys), extraction.reason, new)
+    # Source observations and queue state now survive a WordPress outage.
+    lock.assert_held()
+    store.complete_scan(run_id, end)
     checks = {}
     with wp_session() as wp:
         for observation in ordered:
@@ -983,10 +1064,14 @@ def _scan_anchored(store, vk, settings, end, dry_run, trigger, lock, run_id, wp_
                 break
             processed += 1
             lock.assert_held()
-            extraction = vk.extract(key)
+            extraction = source_reads.get(key)
+            if extraction is None:
+                # The pre-WP batch reached MAX_POSTS_PER_RUN. Leave this row in
+                # its durable queue state for the next run; never call VK here.
+                break
             lock.assert_held()
             store.save_post(key, extraction)
-            if extraction.status in ('auth_required', 'access_restricted', 'retryable_error'):
+            if extraction.status in ('auth_required', 'access_restricted', 'retryable_error', 'budget_exhausted'):
                 return RunResult(extraction.status if extraction.status != 'retryable_error' else 'incomplete',
                                  len(keys), extraction.reason, new, **counters)
             status, reason, _, _ = store.anchored_queue_state(key)
@@ -1020,6 +1105,7 @@ def run_once(settings, db, vk=None, *, store=None, wp=None, trigger='manual', dr
     now = now or datetime.now(timezone.utc)
     run_id = store.start_run(trigger, settings.browser_mode)
     result = RunResult('error', reason='synchronization failed; check configuration and access')
+    scanner = None
     try:
         with db.run_lock() as lock:
             if not lock:
@@ -1032,18 +1118,22 @@ def run_once(settings, db, vk=None, *, store=None, wp=None, trigger='manual', dr
                     checkpoint = store.checkpoint()
                     start = start or (max(settings.initial_scan_from, checkpoint - timedelta(hours=settings.lookback_hours)) if checkpoint else settings.initial_scan_from)
                 lock.assert_held()
-                with (nullcontext(vk) if vk is not None else _vk_session(settings)) as scanner:
+                with (nullcontext(vk) if vk is not None else _vk_session(settings, db, run_id)) as scanner:
                     if anchored:
                         scanned = _scan_anchored(store, scanner, settings, end, dry_run, trigger, lock, run_id,
                                                  (lambda: nullcontext(wp)) if wp is not None else (lambda: _wp_session(settings)),
                                                  min(limit or settings.max_posts_per_run, settings.max_posts_per_run))
                     else:
                         scanned = _scan(store, scanner, start, end, min(limit or settings.max_posts_per_run, settings.max_posts_per_run), dry_run, lock,
-                                        (lambda: nullcontext(wp)) if wp is not None else (lambda: _wp_session(settings)))
-                if scanned.status in ('review', 'processed', 'no_new_posts') and not anchored and not dry_run and trigger != 'backfill':
-                    lock.assert_held()
-                    store.complete_scan(run_id, end)
+                                        (lambda: nullcontext(wp)) if wp is not None else (lambda: _wp_session(settings)),
+                                        on_complete=(lambda: store.complete_scan(run_id, end))
+                                        if not dry_run and trigger != 'backfill' else None)
                 result = scanned
+                if hasattr(scanner, 'api_calls'):
+                    from .vk_budget import budget_usage
+                    used = budget_usage(db)
+                    result = replace(result, api_calls=scanner.api_calls, api_budget_used=used,
+                                     api_budget_remaining=max(0, settings.vk_api_budget_monthly - used))
     finally:
         store.finish_run(run_id, result.status, result.discovered, result.reason, result.new, result.ready, result.review, result.skipped)
     return result

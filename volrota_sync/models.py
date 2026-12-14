@@ -1,7 +1,7 @@
 """PostgreSQL state schema; timestamps are timezone-aware."""
-from datetime import datetime
+from datetime import date, datetime
 from uuid import UUID
-from sqlalchemy import BigInteger, CheckConstraint, DateTime, ForeignKey, Index, Integer, String, Text, UniqueConstraint, func
+from sqlalchemy import BigInteger, CheckConstraint, Date, DateTime, ForeignKey, Index, Integer, String, Text, UniqueConstraint, func
 from sqlalchemy.dialects.postgresql import JSONB, UUID as PGUUID
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
@@ -158,3 +158,23 @@ class WriteStep(Base):
     remote_id: Mapped[int | None] = mapped_column(BigInteger)
     reason: Mapped[str | None] = mapped_column(Text)
     created_at: Mapped[datetime] = timestamp()
+
+
+class VkApiBudget(Base):
+    """Persistent monthly reservation counter for VK API attempts."""
+    __tablename__ = 'vk_api_budgets'
+    __table_args__ = (CheckConstraint('reserved_calls >= 0', name='ck_vk_api_budgets_nonnegative'),)
+    period_start: Mapped[date] = mapped_column(Date, primary_key=True)
+    reserved_calls: Mapped[int] = mapped_column(Integer, nullable=False, server_default='0')
+    updated_at: Mapped[datetime] = timestamp()
+
+
+class VkApiCall(Base):
+    """Append-only ledger; reservations are committed before network attempts."""
+    __tablename__ = 'vk_api_calls'
+    __table_args__ = (Index('ix_vk_api_calls_period', 'period_start'), Index('ix_vk_api_calls_run', 'run_id'))
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    period_start: Mapped[date] = mapped_column(Date, ForeignKey('vk_api_budgets.period_start', ondelete='RESTRICT'), nullable=False)
+    method: Mapped[str] = mapped_column(String(80), nullable=False)
+    run_id: Mapped[int | None] = mapped_column(ForeignKey('sync_runs.id', ondelete='RESTRICT'))
+    reserved_at: Mapped[datetime] = timestamp()

@@ -1,68 +1,57 @@
 window.STATE =
 {
-  "slug": "headless-check",
-  "dir": "2026-12-04-headless-check--wip",
-  "title": "???????? headless ? ???????",
+  "slug": "vk-api-migration",
+  "dir": "2026-12-14-vk-api-migration--wip",
+  "title": "Миграция чтения VK на API",
   "mode": "full",
   "depth": "normal",
   "polish": null,
   "tier": null,
-  "briefFile": "2026-12-04-brief.md",
+  "briefFile": "2026-12-14-brief.md",
   "memoryFile": "AGENTS.md",
   "skillDir": "C:\\Users\\McHomak\\.agents\\skills\\autopilot",
-  "startedAt": "2026-12-04T20:31:23+03:00",
-  "updatedAt": "2026-12-04T20:41:26+03:00",
+  "startedAt": "2026-12-14T14:54:18+03:00",
+  "updatedAt": "2026-12-14T16:53:06+03:00",
   "finishedAt": null,
   "stages": [
     {
       "id": "preflight",
-      "status": "done",
-      "startedAt": "2026-12-04T20:31:23+03:00",
-      "finishedAt": "2026-12-04T20:34:27+03:00"
+      "status": "done"
     },
     {
       "id": "manifest",
-      "status": "done",
-      "finishedAt": "2026-12-04T20:34:27+03:00"
+      "status": "done"
     },
     {
       "id": "briefing",
-      "status": "skipped",
-      "note": "?????? ??????? ? ???????????"
+      "status": "skipped"
     },
     {
       "id": "spec",
-      "status": "done",
-      "finishedAt": "2026-12-04T20:34:27+03:00"
+      "status": "done"
     },
     {
       "id": "plan",
-      "status": "done",
-      "finishedAt": "2026-12-04T20:34:27+03:00"
+      "status": "done"
     },
     {
       "id": "build",
-      "status": "done",
-      "startedAt": "2026-12-04T20:34:27+03:00",
-      "finishedAt": "2026-12-04T20:40:48+03:00"
+      "status": "done"
     },
     {
       "id": "review",
-      "status": "done",
-      "finishedAt": "2026-12-04T20:40:48+03:00"
+      "status": "done"
     },
     {
       "id": "final",
       "status": "failed",
-      "startedAt": "2026-12-04T20:40:48+03:00",
-      "finishedAt": "2026-12-04T20:41:26+03:00",
-      "note": "End-to-end blocked"
+      "note": "Внешняя приёмка не выполнена: нет разрешённого ключа и изолированного WordPress; Ubuntu не проверена"
     }
   ],
   "requirements": {
-    "total": 5,
+    "total": 18,
     "done": 0,
-    "inTicket": 5,
+    "inTicket": 18,
     "inSpec": 0,
     "placeholder": 0,
     "deferred": 0,
@@ -70,21 +59,18 @@ window.STATE =
   },
   "tickets": [],
   "singlePass": null,
-  "tests": "29 unittest OK; end-to-end BLOCKED",
+  "tests": "283 passed, 3 skipped; PostgreSQL, включая блокировки; Compose config и build прошли",
   "debt": {
     "placeholders": [],
     "assumptions": [],
     "emptyEnv": []
   },
   "additions": [],
-  "coverage": null,
+  "coverage": {"found": 6, "fixed": 6, "deferred": 0},
   "concerns": [],
   "reviewers": {
     "manifestSpec": null,
     "craft": null
   },
-  "blind": {
-    "status": "partial",
-    "reason": "End-to-end draft and server load measurement not completed"
-  }
+  "blind": {"status": "partial", "reason": "Живой VK, Ubuntu и изолированный WordPress недоступны"}
 }
