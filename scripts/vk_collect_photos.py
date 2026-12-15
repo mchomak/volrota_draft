@@ -152,8 +152,16 @@ def run(checkpoint_path, media_dir, report_path, adapter=None):
             metadata = attachment.get("metadata") if isinstance(attachment.get("metadata"), dict) else {}
             owner, media_id = metadata.get("owner_id"), metadata.get("id")
             sizes = metadata.get("sizes")
-            urls = [size.get("url") for size in sizes if isinstance(size, dict)
-                    and isinstance(size.get("url"), str)] if isinstance(sizes, list) else []
+            available_sizes = []
+            if isinstance(sizes, list):
+                for size in sizes:
+                    if not isinstance(size, dict):
+                        continue
+                    width, height, url = size.get("width"), size.get("height"), size.get("url")
+                    if (type(width) is int and width > 0 and type(height) is int and height > 0
+                            and isinstance(url, str)):
+                        available_sizes.append((width * height, url))
+            urls = [url for _, url in sorted(available_sizes, key=lambda item: item[0], reverse=True)]
             if type(owner) is not int or owner == 0 or type(media_id) is not int or media_id <= 0 or not urls:
                 entry.update(status="review", reason_code="url_unavailable")
                 review = True

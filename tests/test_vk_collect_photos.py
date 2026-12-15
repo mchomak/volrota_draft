@@ -35,7 +35,7 @@ def png():
 def photo(owner, media, url):
     return {"order": 1, "type": "photo", "metadata": {
         "owner_id": owner, "id": media,
-        "sizes": [{"type": "z", "url": url}],
+        "sizes": [{"type": "z", "url": url, "width": 100, "height": 100}],
     }}
 
 
@@ -47,6 +47,7 @@ class FakeAdapter:
 
     def photo(self, post_id, owner, media):
         self.calls.append((post_id, owner, media))
+        self.tried_urls = self.photo_urls[(post_id, owner, media)]
         value = self.outcomes[(owner, media)]
         if isinstance(value, Exception):
             raise value
@@ -71,6 +72,25 @@ def test_collects_in_order_deduplicates_and_keeps_group_labels(tmp_path, monkeyp
     assert [entry["order"] for entry in report["photos"]] == [1, 2, 1]
     assert len({entry["sha256"] for entry in report["photos"]}) == 1
     assert "cdn.invalid" not in (tmp_path / "report.json").read_text()
+
+
+def test_photo_sizes_are_validated_and_ordered_largest_first(tmp_path, monkeypatch):
+    attachment = photo(-158520732, 91, "https://cdn.invalid/small")
+    attachment["metadata"]["sizes"] = [
+        {"url": "https://cdn.invalid/small", "width": 100, "height": 100},
+        {"url": "https://cdn.invalid/large", "width": 1600, "height": 1200},
+        {"url": "https://cdn.invalid/bad-bool", "width": True, "height": 5000},
+        {"url": "https://cdn.invalid/bad-dimensions", "width": "4000", "height": 4000},
+    ]
+    cp = checkpoint(tmp_path / "details.json", [post(11, "unmatched", [attachment])])
+    body = png()
+    details = collector.media.inspect_image(body, "image/png", len(body))
+    adapter = FakeAdapter({(-158520732, 91): (body, details)})
+    monkeypatch.setattr(collector, "_build_adapter", lambda: adapter)
+
+    collector.run(cp, tmp_path / "media", tmp_path / "report.json")
+
+    assert adapter.tried_urls == ["https://cdn.invalid/large", "https://cdn.invalid/small"]
 
 
 def test_failures_are_safe_editor_review_codes_and_resume_verified_file(tmp_path, monkeypatch):
