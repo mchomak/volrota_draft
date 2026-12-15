@@ -10,6 +10,7 @@ from urllib.parse import urlencode
 from urllib.error import URLError
 import json
 import time
+import traceback
 from hashlib import sha256
 
 from ..browser import trusted_vk_url, vk_access
@@ -353,7 +354,8 @@ class _SinglePostCapture:
 
 class VKAdapter:
     def __init__(self, page=None, community_url='https://vk.ru/volrota', owner=-158520732, max_steps=40,
-                 service_key=None, reserve_call=None, api_version='5.199', max_pages=100):
+                 service_key=None, reserve_call=None, api_version='5.199', max_pages=100,
+                 http_transport=None, scan_diagnostic=None):
         parsed = urlsplit(community_url)
         if not trusted_vk_url(community_url) or parsed.query or parsed.fragment:
             raise ValueError('Untrusted community URL')
@@ -362,6 +364,8 @@ class VKAdapter:
         self.page, self.community_url, self.owner, self.max_steps = page, community_url, owner, max_steps
         self.service_key, self.reserve_call = service_key, reserve_call
         self.api_version, self.max_pages = api_version, max_pages
+        self.http_transport = http_transport
+        self.scan_diagnostic = scan_diagnostic
         self.api_calls = 0
         self.scan_anchor = None
         self.cache = {}
@@ -531,7 +535,9 @@ class VKAdapter:
                           headers={'Content-Type': 'application/x-www-form-urlencoded'})
         for attempt in range(3):
             try:
-                with build_opener().open(request, timeout=20) as response:
+                opener = self.http_transport or build_opener()
+                response_context = opener(request, timeout=20) if self.http_transport else opener.open(request, timeout=20)
+                with response_context as response:
                     payload = json.loads(response.read(2_000_001))
                 if not isinstance(payload, dict):
                     raise ValueError('invalid VK response')
@@ -670,7 +676,15 @@ class VKAdapter:
         except VKApiError as exc:
             observations = tuple(ScanObservation(key, 'https://vk.ru/wall' + key[3:], stamp) for key, stamp in found.items())
             return ScanResult(tuple(o.key for o in observations), False, 'VK API access or availability failure', exc.status, observations)
-        except Exception:
+        except Exception as exc:
+            if self.scan_diagnostic:
+                try:
+                    frames = traceback.extract_tb(exc.__traceback__)
+                    self.scan_diagnostic({"exception_class": type(exc).__name__,
+                                          "frames": [{"file": __import__('os').path.basename(f.filename),
+                                                      "line": f.lineno} for f in frames]})
+                except Exception:
+                    pass
             observations = tuple(ScanObservation(key, 'https://vk.ru/wall' + key[3:], stamp) for key, stamp in found.items())
             return ScanResult(tuple(o.key for o in observations), False, 'VK scan incomplete or response changed', 'retryable_error', observations)
 

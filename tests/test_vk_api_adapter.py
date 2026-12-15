@@ -51,6 +51,40 @@ def test_api_scan_reads_and_rechecks_window_and_caches_complete_posts(monkeypatc
     assert adapter.extract('vk:-158520732_8').status == 'ready'
 
 
+def test_builtin_scan_accepts_injected_loopback_transport_and_anchor():
+    calls = []
+    item = post(22540)
+    class Transport:
+        def __call__(self, request, timeout):
+            from urllib.parse import parse_qs
+            fields = parse_qs(request.data.decode())
+            calls.append(fields['offset'][0])
+            return Response(wall([item], total=1))
+    adapter = VKAdapter(service_key='proxy-placeholder', http_transport=Transport())
+    adapter.scan_anchor = 'vk:-158520732_22540'
+    result = adapter.scan(datetime(2026, 1, 1, tzinfo=timezone.utc),
+                          datetime(2028, 1, 1, tzinfo=timezone.utc))
+    assert result.complete and result.reached_anchor == 'vk:-158520732_22540'
+    assert calls == ['0', '0']  # page plus stable-window recheck
+    assert adapter.api_calls == 2
+
+
+def test_scan_diagnostic_callback_contains_only_exception_type_and_locations():
+    diagnostics = []
+    class Broken:
+        def __call__(self, request, timeout):
+            return Response({'response': {'count': 1, 'items': [{'bad': 'shape'}]}})
+    adapter = VKAdapter(service_key='placeholder', http_transport=Broken(),
+                        scan_diagnostic=diagnostics.append)
+    result = adapter.scan(datetime(2026, 1, 1, tzinfo=timezone.utc),
+                          datetime(2028, 1, 1, tzinfo=timezone.utc))
+    assert not result.complete
+    assert len(diagnostics) == 1
+    assert set(diagnostics[0]) == {'exception_class', 'frames'}
+    assert diagnostics[0]['exception_class'] == 'ValueError'
+    assert all(set(frame) == {'file', 'line'} for frame in diagnostics[0]['frames'])
+
+
 def test_api_scan_rejects_window_that_changes_during_verification(monkeypatch):
     calls = 0
 
